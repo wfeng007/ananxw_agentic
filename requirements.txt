@@ -1,0 +1,11 @@
+# SPTA Agent Runtime Dependencies
+ananxw-framework>=0.3.0
+
+#
+agentscope==1.0.17
+agentscope-runtime==1.1.0
+
+#
+fastapi>=0.135.1
+uvicorn>=0.24.0
+pydantic>=2.0.0
