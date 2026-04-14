@@ -9,3 +9,7 @@ agentscope-runtime==1.1.0
 fastapi>=0.135.1
 uvicorn>=0.24.0
 pydantic>=2.0.0
+
+#
+deepeval
+openjudge
