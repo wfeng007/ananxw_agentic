@@ -45,9 +45,6 @@ MAX_CONDENSED_LEVEL = 3  # 最大浓缩层级
 class MemoryMark:
     """LCM 消息类型标记（定义在 InMemoryMemory 外部）"""
     
-    # 叶子节点（最底层）
-    THING_SUMMARY_LEAF = "THING_SUMMARY_LEAF"
-    
     # 浓缩节点（上层）
     SUMMARY_CONDENSED = "SUMMARY_CONDENSED"
 
@@ -227,9 +224,17 @@ class LcmInMemoryMemory(InMemoryMemory):
         """获取指定 mark 的所有消息"""
         return await self.get_memory(mark=mark)
     
-    async def get_all_messages_grouped(self) -> Dict[str, List[ASMsg]]:
+    async def get_all_messages_grouped(
+        self,
+        leaf_mark: Optional[str] = None,
+    ) -> Dict[str, List[ASMsg]]:
         """
         获取所有消息并按类型分组
+        
+        Args:
+            leaf_mark: 叶子节点的 Mark（可选）
+                - None: 使用默认逻辑识别
+                - 有值：使用指定的 Mark
         
         Returns:
             {
@@ -248,7 +253,7 @@ class LcmInMemoryMemory(InMemoryMemory):
         for msg, marks in self.content:
             if not marks:
                 result["raw"].append(msg)
-            elif MemoryMark.THING_SUMMARY_LEAF in marks:
+            elif leaf_mark is not None and marks == leaf_mark:
                 result["leaf"].append(msg)
             elif MemoryMark.SUMMARY_CONDENSED in marks:
                 result["condensed"].append(msg)
@@ -776,7 +781,9 @@ class ContextBuilder:
         available_tokens = self.budget.usable - system_tokens
         
         # Step 2: 从 LcmInMemoryMemory 提取消息
-        grouped_msgs = await self.engine._memory.get_all_messages_grouped()
+        # 根据引擎模式传递正确的 leaf_mark
+        leaf_mark = self.engine._external_leaf_mark or self.engine.INTERNAL_LEAF_MARK
+        grouped_msgs = await self.engine._memory.get_all_messages_grouped(leaf_mark=leaf_mark)
         raw_msgs = grouped_msgs["raw"]
         leaf_msgs = grouped_msgs["leaf"]
         condensed_msgs = grouped_msgs["condensed"]
@@ -900,13 +907,22 @@ class LcmContextEngine:
     2. 分层摘要管理
     3. 窗口缓存管理（使用 LcmInMemoryMemory）
     4. 构建活跃上下文
+    
+    叶子节点触发模式:
+    - 内部模式: 使用 SUMMARY_LEAF 标记，达到阈值自动触发浓缩
+    - 外部模式: 使用外部配置的 Mark，由外部控制摘要生成时机
     """
+    
+    # 内部模式的叶子节点 Mark
+    INTERNAL_LEAF_MARK = "SUMMARY_LEAF"
     
     def __init__(
         self,
         memory: Optional[LcmInMemoryMemory] = None,
         lossless_store: Optional[LosslessStore] = None,
         cleanup_strategy: str = "auto",  # "auto", "manual", "token_based"
+        external_leaf_mark: Optional[str] = None,  # 外部 Leaf Mark，有值则启用外部模式
+        messages_per_leaf: int = 3,  # 内部模式：每个叶子节点包含的普通消息数
         **kwargs,
     ):
         """
@@ -919,10 +935,19 @@ class LcmContextEngine:
                 - "auto": 每次 add 后自动清理
                 - "manual": 手动触发清理
                 - "token_based": 基于 token 的清理
+            external_leaf_mark: 外部 Leaf 节点 Mark
+                - None: 内部模式，使用 SUMMARY_LEAF，自动触发浓缩
+                - 有值: 外部模式，使用配置的 Mark，不自动触发浓缩
+                - 这是外部/内部 Leaf 逻辑的快速开关
             **kwargs: 其他参数
                 - max_raw_messages: 保留的最大普通消息数（默认 500）
                 - max_tokens: token 预算（默认 50000）
         """
+        # 保存配置
+        self._external_leaf_mark = external_leaf_mark
+        self._messages_per_leaf = messages_per_leaf  # 内部模式：每组消息数
+        self._pending_messages: List[str] = []  # 内部模式：等待生成叶子的消息 ID 列表
+        
         # 根据策略配置 hooks
         if cleanup_strategy == "auto":
             hooks = {
@@ -1054,11 +1079,44 @@ class LcmContextEngine:
         # 3. 添加到 LcmInMemoryMemory（自动触发清理 hook）
         await self._memory.add(as_msg, marks=type_mark)
         
-        # 4. 检查是否需要压缩
-        if type_mark == MemoryMark.THING_SUMMARY_LEAF:
-            await self._checkAndCompact()
+        # 4. 内部模式：自动按数量分组创建叶子节点
+        if self._external_leaf_mark is None and type_mark is None:
+            # 内部模式且是普通消息，累积到待处理列表
+            self._pending_messages.append(msg_id)
+            
+            # 达到阈值时自动创建叶子节点
+            if len(self._pending_messages) >= self._messages_per_leaf:
+                await self._auto_create_leaf()
+        
+        # 5. 浓缩检查已移到 updateLeafContent 中
+        # 因为浓缩需要叶子节点 isSummarized=True
         
         return msg_id
+    
+    async def _auto_create_leaf(self):
+        """
+        内部模式：自动创建叶子节点
+        
+        当普通消息数量达到 messages_per_leaf 阈值时，自动创建一个叶子节点占位符。
+        """
+        if not self._pending_messages:
+            return
+        
+        # 使用累积的消息 ID 创建叶子节点
+        message_ids = self._pending_messages.copy()
+        self._pending_messages.clear()
+        
+        # 创建叶子占位符
+        leaf_id = await self.addLeafPlaceholder(
+            thing_id=f"thing_auto_{len(self._leafNodes)+1:03d}",
+            message_ids=message_ids,
+        )
+        
+        print(f"[内部模式] 自动创建叶子节点：{leaf_id[:8]}... (包含 {len(message_ids)} 条消息)")
+        
+        # TODO: 这里之后可以自动调用 LLM 生成摘要
+        # 例如：content = await llm.generate_summary(message_ids)
+        # await self.updateLeafContent(leaf_id, content)
     
     async def addLeafPlaceholder(
         self,
@@ -1105,10 +1163,19 @@ class LcmContextEngine:
         )
         self._leafNodes[summary_id] = leaf_node
         
+        # 根据模式选择 Mark：
+        # - 外部模式：使用外部配置的 Mark
+        # - 内部模式：使用 INTERNAL_LEAF_MARK
+        leaf_mark = (
+            self._external_leaf_mark 
+            if self._external_leaf_mark is not None 
+            else self.INTERNAL_LEAF_MARK
+        )
+        
         # 添加到窗口缓存，标记为叶子节点
         await self.addMessage(
             leaf_msg,
-            type_mark=MemoryMark.THING_SUMMARY_LEAF,
+            type_mark=leaf_mark,
             thing_id=leaf_node.thingId,
             summary_id=summary_id,
             summary_level=1,
@@ -1146,6 +1213,70 @@ class LcmContextEngine:
                 "summary_kind": "leaf",
             },
         )
+        
+        # 更新摘要后，检查是否需要浓缩
+        await self._checkAndCompact()
+    
+    async def triggerLeafSummary(
+        self,
+        summary_id: str,
+    ):
+        """
+        触发指定 Leaf 的摘要生成（外部模式专用）
+        
+        在外部模式下，调用此方法通知引擎开始生成指定 Leaf 的摘要。
+        之后引擎可以调用 LLM 或其他逻辑生成摘要内容。
+        
+        Args:
+            summary_id: 叶子节点的 summary_id
+        
+        Raises:
+            ValueError: 当 summary_id 不存在时
+        """
+        if summary_id not in self._leafNodes:
+            raise ValueError(f"Leaf node {summary_id} not found")
+        
+        leaf_node = self._leafNodes[summary_id]
+        
+        # 标记为正在生成摘要（防止被意外浓缩）
+        # 这里可以扩展状态机，目前先用 isSummarized 控制
+        # 后续可以添加：leaf_node.summary_status = "generating"
+        
+        print(f"[外部模式] 触发 Leaf 摘要生成：{summary_id}")
+        # TODO: 这里之后可以调用 LLM 生成摘要
+        # 例如：content = await llm.generate_summary(leaf_node.messageIds)
+        # await self.updateLeafContent(summary_id, content)
+    
+    async def updateLeafSummaryByMsgId(
+        self,
+        msg_id: str,
+        content: str,
+    ):
+        """
+        快速更新叶子节点摘要（通过 msg.id 指定）
+        
+        外部模式下的便捷方法，允许通过消息 ID 快速更新摘要内容。
+        
+        Args:
+            msg_id: 叶子节点的消息 ID（ASMsg.id）
+            content: 摘要内容
+        
+        Raises:
+            ValueError: 当 msg_id 对应的叶子节点不存在时
+        """
+        # 遍历查找对应的叶子节点
+        target_summary_id = None
+        for summary_id, leaf_node in self._leafNodes.items():
+            if leaf_node.msgId == msg_id:
+                target_summary_id = summary_id
+                break
+        
+        if target_summary_id is None:
+            raise ValueError(f"Leaf node with msg_id {msg_id} not found")
+        
+        # 调用 updateLeafContent
+        await self.updateLeafContent(target_summary_id, content)
+        print(f"[外部模式] 通过 msg_id 更新 Leaf 摘要：{msg_id} -> {target_summary_id}")
     
     async def _checkAndCompact(self):
         """检查并执行压缩"""
@@ -1295,17 +1426,27 @@ class LcmContextEngine:
             max_raw_messages: 保留的最大普通消息数
         """
         await self._memory.trigger_cleanup(max_raw_messages=max_raw_messages)
+    
+    async def checkAndCompact(self):
+        """
+        手动触发浓缩检查（外部模式专用）
+        
+        在外部模式下，当外部完成摘要生成后，可以调用此方法手动触发浓缩检查。
+        内部模式下此方法自动调用，无需手动调用。
+        """
+        await self._checkAndCompact()
 
 # 基础调试参考代码
 # 不要随便删除
 async def main():
-    """LcmContextEngine 递归浓缩测试 - 外部触发模式"""
+    """LcmContextEngine 递归浓缩测试 - 内部模式"""
     print("=" * 60)
-    print("LcmContextEngine 递归浓缩测试 - 支持 level 1→2→3")
+    print("LcmContextEngine 递归浓缩测试 - 内部模式（SUMMARY_LEAF）")
     print("=" * 60)
 
     memory = InMemoryMemory()
     lossless_store = LosslessStore()
+    # 不传 external_leaf_mark，使用内部模式
     engine = LcmContextEngine(memory, lossless_store)
 
     all_leaf_ids = []
