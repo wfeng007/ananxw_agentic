@@ -8,11 +8,21 @@ LcmContextEngine - 简化版 LCM (Lossless Context Management) 上下文管理�
 当前版本使用 Mock 摘要生成（简单字符串拼接），后续可集成 AgentScope LLM 调用。
 
 分层结构:
-- THING_SUMMARY_LEAF: 叶子节点，由外部写入占位，引擎负责更新内容
-- SUMMARY_CONDENSED: 浓缩节点，多个叶子节点聚合成浓缩节点
+- 叶子节点 (Leaf): 最底层摘要节点
+  * 内部模式：使用 SUMMARY_LEAF 标记，引擎自动按数量创建
+  * 外部模式：使用外部配置的 Mark，由外部手动创建
+- 浓缩节点 (Condensed): 多个叶子/浓缩节点聚合成上层节点
 
 压缩触发规则:
 - Condensed 触发：叶子节点数 >= condensedThreshold 时创建浓缩节点
+
+模式配置:
+- external_leaf_mark: 外部 Leaf Mark 配置
+  * None: 内部模式，使用 SUMMARY_LEAF
+  * 有值：外部模式，使用配置的 Mark
+
+数据模型和存储层:
+- 从 context_model_store 导入 MemoryMark, SummaryNode, LosslessStore 等
 """
 
 import json
@@ -24,29 +34,270 @@ from pathlib import Path
 from typing import Optional, Dict, Any, Callable, Awaitable, List
 from agentscope.memory import InMemoryMemory
 from agentscope.message import Msg as ASMsg
+from agentscope.model import ChatModelBase
+from abc import ABC, abstractmethod
+
+# 从 context_model_store 导入数据模型和存储层
+from context_model_store import (
+    MemoryMark,
+    SummaryNode,
+    TokenEstimator,
+    ContextBudget,
+    ActiveContext,
+    LosslessStore,
+)
+
+
+
 
 
 # ============================================================================
-# 常量定义
+# 摘要策略接口定义
 # ============================================================================
 
-DEFAULT_DB_PATH = "./lcm_workspace/lossless_store.db"
-
-# 压缩触发阈值
-LEAF_THRESHOLD = 3  # 叶子节点数达到这个值时触发浓缩
-CONDENSED_THRESHOLD = 3  # 未浓缩的叶子节点数达到这个值时创建浓缩节点
-MAX_CONDENSED_LEVEL = 3  # 最大浓缩层级
-
-
-# ============================================================================
-# Mark 定义（外部实现）
-# ============================================================================
-
-class MemoryMark:
-    """LCM 消息类型标记（定义在 InMemoryMemory 外部）"""
+class SummarizerBase(ABC):
+    """摘要器抽象基类"""
     
-    # 浓缩节点（上层）
-    SUMMARY_CONDENSED = "SUMMARY_CONDENSED"
+    @abstractmethod
+    async def summarize_leaf(
+        self,
+        messages: List[ASMsg],
+        existing_summary: Optional[str] = None,
+    ) -> str:
+        """
+        对叶子节点关联的消息进行摘要
+        
+        Args:
+            messages: 要摘要的消息列表
+            existing_summary: 可选的已有摘要（用于增量摘要）
+        
+        Returns:
+            摘要内容字符串
+        """
+        pass
+    
+    @abstractmethod
+    async def summarize_condensed(
+        self,
+        nodes: List["SummaryNode"],
+    ) -> str:
+        """
+        对多个摘要节点进行浓缩
+        
+        Args:
+            nodes: 要浓缩的摘要节点列表
+        
+        Returns:
+            浓缩后的内容字符串
+        """
+        pass
+
+
+class SimpleSummarizer(SummarizerBase):
+    """
+    简单摘要器 - 基于固定字符数拼接
+    
+    策略：
+    1. Leaf 摘要：截取每条消息的前 N 个字符，按格式拼接
+    2. Condensed 摘要：直接拼接各节点内容
+    """
+    
+    def __init__(self, max_chars_per_msg: int = 100, max_msgs: int = 10):
+        """
+        初始化简单摘要器
+        
+        Args:
+            max_chars_per_msg: 每条消息最大截取的字符数
+            max_msgs: 最多处理的消息数
+        """
+        self.max_chars_per_msg = max_chars_per_msg
+        self.max_msgs = max_msgs
+    
+    async def summarize_leaf(
+        self,
+        messages: List[ASMsg],
+        existing_summary: Optional[str] = None,
+    ) -> str:
+        """简单拼接叶子节点的消息"""
+        if not messages:
+            return ""
+        
+        # 限制消息数量
+        limited_msgs = messages[:self.max_msgs]
+        
+        # 截取并拼接
+        parts = []
+        for i, msg in enumerate(limited_msgs):
+            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            truncated = content[:self.max_chars_per_msg]
+            if len(content) > self.max_chars_per_msg:
+                truncated += "..."
+            parts.append(f"[{i+1}] {truncated}")
+        
+        return "\n".join(parts)
+    
+    async def summarize_condensed(
+        self,
+        nodes: List["SummaryNode"],
+    ) -> str:
+        """简单拼接浓缩节点"""
+        if not nodes:
+            return ""
+        
+        # 直接拼接各节点内容
+        contents = [node.content for node in nodes if node.content]
+        return "\n\n".join(contents)
+
+
+class LLMSummarizer(SummarizerBase):
+    """
+    LLM 摘要器 - 使用 AgentScope Model 进行摘要
+    
+    需要传入配置好的 ChatModelBase 实例
+    """
+    
+    def __init__(
+        self,
+        model: ChatModelBase,
+        max_chars_per_msg: int = 500,
+        max_msgs: int = 20,
+    ):
+        """
+        初始化 LLM 摘要器
+        
+        Args:
+            model: AgentScope 的 ChatModel 实例
+            max_chars_per_msg: 每条消息最大截取的字符数（防止 prompt 过长）
+            max_msgs: 最多处理的消息数
+        """
+        self.model = model
+        self.max_chars_per_msg = max_chars_per_msg
+        self.max_msgs = max_msgs
+    
+    async def summarize_leaf(
+        self,
+        messages: List[ASMsg],
+        existing_summary: Optional[str] = None,
+    ) -> str:
+        """使用 LLM 生成叶子节点摘要"""
+        if not messages:
+            return ""
+        
+        # 限制消息数量并截取内容
+        limited_msgs = messages[:self.max_msgs]
+        msg_texts = []
+        for i, msg in enumerate(limited_msgs):
+            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            truncated = content[:self.max_chars_per_msg]
+            if len(content) > self.max_chars_per_msg:
+                truncated += "..."
+            msg_texts.append(f"{msg.role} ({i+1}): {truncated}")
+        
+        # 构建 prompt
+        if existing_summary:
+            prompt = f"""请为以下对话历史生成简洁的摘要（3-5 句话），保留关键信息：
+
+已有摘要（可选参考）：
+{existing_summary}
+
+对话历史：
+{chr(10).join(msg_texts)}
+
+请生成摘要："""
+        else:
+            prompt = f"""请为以下对话历史生成简洁的摘要（3-5 句话），保留关键信息：
+
+对话历史：
+{chr(10).join(msg_texts)}
+
+请生成摘要："""
+        
+        # 调用 LLM
+        try:
+            response = await self.model(
+                messages=[
+                    {"role": "system", "content": "你是一个专业的摘要助手，擅长提取对话的关键信息并生成简洁的摘要。"},
+                    {"role": "user", "content": prompt},
+                ]
+            )
+            
+            # 提取响应内容
+            if hasattr(response, 'content'):
+                summary = response.content
+                if isinstance(summary, list):
+                    summary = '\n'.join(
+                        block.get('text', '') 
+                        for block in summary 
+                        if isinstance(block, dict) and block.get('type') == 'text'
+                    )
+                else:
+                    summary = str(summary)
+                return summary.strip()
+            else:
+                return str(response).strip()
+        except Exception as e:
+            # LLM 调用失败时降级为简单摘要
+            import logging
+            logging.warning(f"LLM 摘要失败，降级为简单摘要：{e}")
+            simple = SimpleSummarizer(
+                max_chars_per_msg=self.max_chars_per_msg,
+                max_msgs=self.max_msgs,
+            )
+            return await simple.summarize_leaf(messages, existing_summary)
+    
+    async def summarize_condensed(
+        self,
+        nodes: List["SummaryNode"],
+    ) -> str:
+        """使用 LLM 浓缩多个摘要节点"""
+        if not nodes:
+            return ""
+        
+        # 构建输入文本
+        node_texts = []
+        for i, node in enumerate(nodes):
+            node_texts.append(f"[摘要 {i+1}, 层级 L{node.level}]:\n{node.content}")
+        
+        prompt = f"""请为以下多个摘要节点生成一个综合的浓缩摘要（5-8 句话），保留各摘要的关键信息：
+
+{chr(10).join(node_texts)}
+
+请生成浓缩摘要："""
+        
+        # 调用 LLM
+        try:
+            response = await self.model(
+                messages=[
+                    {"role": "system", "content": "你是一个专业的摘要助手，擅长综合多个相关摘要并生成连贯的浓缩摘要。"},
+                    {"role": "user", "content": prompt},
+                ]
+            )
+            
+            # 提取响应内容
+            if hasattr(response, 'content'):
+                summary = response.content
+                if isinstance(summary, list):
+                    summary = '\n'.join(
+                        block.get('text', '') 
+                        for block in summary 
+                        if isinstance(block, dict) and block.get('type') == 'text'
+                    )
+                else:
+                    summary = str(summary)
+                return summary.strip()
+            else:
+                return str(response).strip()
+        except Exception as e:
+            # LLM 调用失败时降级为简单摘要
+            import logging
+            logging.warning(f"LLM 浓缩失败，降级为简单拼接：{e}")
+            simple = SimpleSummarizer()
+            return await simple.summarize_condensed(nodes)
+
+
+
+
+
 
 
 # ============================================================================
@@ -261,494 +512,10 @@ class LcmInMemoryMemory(InMemoryMemory):
         return result
 
 
-# ============================================================================
-# 数据类定义
-# ============================================================================
-
-@dataclass
-class SummaryNode:
-    """摘要节点 - 对应 LCM 论文中的 Summary Node"""
-    msgId: str
-    summaryId: str
-    thingId: str
-    level: int  # 1=叶子，2=一级浓缩，3=二级浓缩
-    kind: str  # "leaf" | "condensed"
-    content: str
-    isSummarized: bool = False
-    tokenCount: int = 0
-    spanStartMsgId: str = ""
-    spanEndMsgId: str = ""
-    messageIds: List[str] = field(default_factory=list)
-    summary_parent_id: Optional[str] = None  # 指向父摘要节点
-
-
-@dataclass
-class TokenEstimator:
-    """简单的 token 估算器（4 字符≈1 token）"""
-    
-    def estimate(self, text: str) -> int:
-        """估算文本的 token 数"""
-        return len(text) // 4
-
-
-@dataclass
-class ContextBudget:
-    """上下文预算配置"""
-    usable: int = 8000  # 可用 token 数
-    history_budget: int = 6000  # 历史消息预算
-
-
-@dataclass
-class ActiveContext:
-    """活跃上下文 - 返回给 LLM 的消息列表"""
-    messages: List[ASMsg]
-    system_prompt: Optional[str]
-    token_estimate: int
-    has_summary: bool = False
-    summary_levels: Dict[int, int] = field(default_factory=dict)
-    raw_message_count: int = 0
-    compression_ratio: float = 0.0
-
 
 # ============================================================================
 # 核心类定义
 # ============================================================================
-
-class LosslessStore:
-    """
-    SQLite 持久化存储 - 支持 LCM 无损上下文管理的消息存储
-
-    数据表设计:
-    - sequence_id: (PRIMARY KEY) INTEGER PRIMARY KEY AUTOINCREMENT
-    - id: 消息唯一标识，使用 Msg.id 或 shortuuid.uuid()
-    - type_mark: 消息类型标记，THING_SUMMARY_LEAF / SUMMARY_CONDENSED / NULL
-    - thing_id: Thing ID (thing_xxx 格式)，叶子/浓缩节点有
-    - thing_parent_id: 父 Thing ID
-    - summary_id: 摘要节点 ID (summ_xxx 格式)，叶子/浓缩节点有
-    - summary_parent_id: 父摘要节点 ID，普通消息指向叶子节点
-    - summary_level: 摘要层级，叶子节点为 1，浓缩节点为父节点 + 1
-    - role: 消息角色 (user/assistant/system)
-    - content: 消息内容
-    - metadata: 附加元数据 (JSON 格式)
-    - created_at: 创建时间戳
-    - created_user: 创建用户
-
-    特性:
-    - 追加写入为主，不支持删除
-    - 写入失败不影响 InMemoryMemory 写入
-    """
-
-    def __init__(self, db_path: str = DEFAULT_DB_PATH):
-        """
-        初始化 LosslessStore
-
-        Args:
-            db_path: 数据库文件路径，默认 "./lcm_workspace/lossless_store.db"
-        """
-        self._db_path = db_path
-        self._ensure_db_dir()
-        self._conn: Optional[sqlite3.Connection] = None
-        self._init_db()
-
-    def _ensure_db_dir(self) -> None:
-        """确保数据库目录存在"""
-        db_dir = os.path.dirname(self._db_path)
-        if db_dir and not os.path.exists(db_dir):
-            Path(db_dir).mkdir(parents=True, exist_ok=True)
-
-    def _get_connection(self) -> sqlite3.Connection:
-        """获取数据库连接（延迟初始化）"""
-        if self._conn is None:
-            self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-        return self._conn
-
-    def _init_db(self) -> None:
-        """初始化数据库表结构"""
-        conn = self._get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS messages (
-                sequence_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                id TEXT NOT NULL UNIQUE,
-                type_mark TEXT,
-                thing_id TEXT,
-                thing_parent_id TEXT,
-                summary_id TEXT,
-                summary_parent_id TEXT,
-                summary_level INTEGER,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                metadata TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                created_user TEXT DEFAULT 'sysdb'
-            )
-        """)
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_summary_id ON messages(summary_id)
-        """)
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_summary_parent_id ON messages(summary_parent_id)
-        """)
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_thing_id ON messages(thing_id)
-        """)
-        conn.commit()
-
-    def add_message(
-        self,
-        msg_id: str,
-        role: str,
-        content: str,
-        type_mark: Optional[str] = None,
-        thing_id: Optional[str] = None,
-        thing_parent_id: Optional[str] = None,
-        summary_id: Optional[str] = None,
-        summary_parent_id: Optional[str] = None,
-        summary_level: Optional[int] = None,
-        metadata: Optional[dict] = None
-    ) -> bool:
-        """
-        追加写入消息
-
-        Args:
-            msg_id: 消息唯一 ID（基于 uuid）
-            role: 消息角色
-            content: 消息内容
-            type_mark: 消息类型标记，THING_SUMMARY_LEAF / SUMMARY_CONDENSED / NULL
-            thing_id: Thing ID (thing_xxx 格式)
-            thing_parent_id: 父 Thing ID
-            summary_id: 摘要节点 ID (summ_xxx 格式)
-            summary_parent_id: 父摘要节点 ID，普通消息指向叶子节点
-            summary_level: 摘要层级
-            metadata: 附加元数据字典
-
-        Returns:
-            写入是否成功
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            metadata_json = json.dumps(metadata) if metadata else None
-
-            cursor.execute("""
-                INSERT INTO messages (
-                    id, type_mark, thing_id, thing_parent_id, summary_id,
-                    summary_parent_id, summary_level, role, content, metadata
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                msg_id, type_mark, thing_id, thing_parent_id, summary_id,
-                summary_parent_id, summary_level, role, content, metadata_json
-            ))
-            conn.commit()
-            return True
-        except sqlite3.Error as e:
-            print(f"LosslessStore 写入失败：{e}")
-            return False
-    
-    def update_message_summary_parent(
-        self,
-        msg_id: str,
-        summary_parent_id: str,
-    ) -> bool:
-        """
-        更新消息的 summary_parent_id
-        
-        Args:
-            msg_id: 消息 ID
-            summary_parent_id: 父摘要节点 ID
-        
-        Returns:
-            更新是否成功
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            
-            cursor.execute("""
-                UPDATE messages
-                SET summary_parent_id = ?
-                WHERE id = ?
-            """, (summary_parent_id, msg_id))
-            
-            conn.commit()
-            return True
-        except sqlite3.Error as e:
-            print(f"LosslessStore 更新 summary_parent_id 失败：{e}")
-            return False
-
-    def get_message(self, msg_id: str) -> Optional[dict]:
-        """
-        根据 ID 获取单条消息
-
-        Args:
-            msg_id: 消息 ID
-
-        Returns:
-            消息字典，未找到返回 None
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM messages WHERE id = ?", (msg_id,))
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
-            return None
-        except sqlite3.Error as e:
-            print(f"LosslessStore 读取失败: {e}")
-            return None
-
-    def update_message(
-        self,
-        msg_id: str,
-        content: Optional[str] = None,
-        summary_parent_id: Optional[str] = None,
-        summary_level: Optional[int] = None,
-        metadata: Optional[dict] = None
-    ) -> bool:
-        """
-        更新消息的字段
-
-        Args:
-            msg_id: 消息 ID
-            content: 新的内容
-            summary_parent_id: 新的父摘要节点 ID
-            summary_level: 新的摘要层级
-            metadata: 新的 metadata
-
-        Returns:
-            更新是否成功
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-
-            updates = []
-            params = []
-            if content is not None:
-                updates.append("content = ?")
-                params.append(content)
-            if summary_parent_id is not None:
-                updates.append("summary_parent_id = ?")
-                params.append(summary_parent_id)
-            if summary_level is not None:
-                updates.append("summary_level = ?")
-                params.append(summary_level)
-            if metadata is not None:
-                updates.append("metadata = ?")
-                params.append(json.dumps(metadata))
-
-            if updates:
-                params.append(msg_id)
-                cursor.execute(
-                    f"UPDATE messages SET {', '.join(updates)} WHERE id = ?",
-                    params
-                )
-                conn.commit()
-            return True
-        except sqlite3.Error as e:
-            print(f"LosslessStore 更新失败: {e}")
-            return False
-
-    def get_messages_by_summary_parent(self, summary_parent_id: str) -> list[dict]:
-        """
-        获取指定父摘要节点关联的所有消息
-
-        Args:
-            summary_parent_id: 父摘要节点 ID
-
-        Returns:
-            消息列表
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM messages WHERE summary_parent_id = ? ORDER BY created_at",
-                (summary_parent_id,)
-            )
-            return [dict(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            print(f"LosslessStore 查询失败: {e}")
-            return []
-
-    def get_messages_by_summary(self, summary_id: str) -> list[dict]:
-        """
-        获取指定摘要节点的所有消息
-
-        Args:
-            summary_id: 摘要节点 ID
-
-        Returns:
-            消息列表
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM messages WHERE summary_id = ? ORDER BY created_at",
-                (summary_id,)
-            )
-            return [dict(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            print(f"LosslessStore 查询失败: {e}")
-            return []
-
-    def get_messages_by_thing(self, thing_id: str) -> list[dict]:
-        """
-        获取指定 Thing 节点关联的所有消息
-
-        Args:
-            thing_id: Thing ID
-
-        Returns:
-            消息列表
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM messages WHERE thing_id = ? ORDER BY created_at",
-                (thing_id,)
-            )
-            return [dict(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            print(f"LosslessStore 查询失败: {e}")
-            return []
-
-    def get_messages_by_type(self, type_mark: str) -> list[dict]:
-        """
-        获取指定类型的所有消息
-
-        Args:
-            type_mark: 消息类型标记
-
-        Returns:
-            消息列表
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM messages WHERE type_mark = ? ORDER BY sequence_id",
-                (type_mark,)
-            )
-            return [dict(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            print(f"LosslessStore 查询失败: {e}")
-            return []
-
-    def get_unassociated_messages(self, limit: int = 10) -> list[dict]:
-        """
-        获取未关联任何叶子的普通消息
-
-        Args:
-            limit: 返回数量限制
-
-        Returns:
-            未关联的消息列表（按 sequence_id 排序）
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT * FROM messages
-                WHERE type_mark IS NULL
-                AND summary_parent_id IS NULL
-                ORDER BY sequence_id
-                LIMIT ?
-            """, (limit,))
-            return [dict(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            print(f"LosslessStore 查询失败: {e}")
-            return []
-
-
-    def get_unsummarized_leaves(self) -> list[dict]:
-        """
-        获取所有未更新的叶子节点（is_summarized=False）
-
-        Returns:
-            叶子节点消息列表
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT * FROM messages
-                WHERE type_mark = 'THING_SUMMARY_LEAF'
-                AND (metadata IS NULL OR json_extract(metadata, '$.is_summarized') = 0
-                     OR json_extract(metadata, '$.is_summarized') IS NULL)
-                ORDER BY created_at
-            """)
-            return [dict(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            print(f"LosslessStore 查询失败: {e}")
-            return []
-
-    def get_recent_messages(self, limit: int = 100) -> list[dict]:
-        """
-        获取最近的 N 条消息
-
-        Args:
-            limit: 返回数量限制
-
-        Returns:
-            消息列表（按时间倒序）
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM messages ORDER BY created_at DESC LIMIT ?",
-                (limit,)
-            )
-            return [dict(row) for row in cursor.fetchall()]
-        except sqlite3.Error as e:
-            print(f"LosslessStore 查询失败: {e}")
-            return []
-
-    def get_stats(self) -> dict:
-        """
-        获取存储统计信息
-
-        Returns:
-            包含计数器的字典
-        """
-        try:
-            conn = self._get_connection()
-            cursor = conn.cursor()
-
-            cursor.execute("SELECT COUNT(*) FROM messages")
-            total = cursor.fetchone()[0]
-
-            cursor.execute("SELECT COUNT(*) FROM messages WHERE type_mark = 'THING_SUMMARY_LEAF'")
-            leaf_count = cursor.fetchone()[0]
-
-            cursor.execute("SELECT COUNT(*) FROM messages WHERE type_mark = 'SUMMARY_CONDENSED'")
-            condensed_count = cursor.fetchone()[0]
-
-            cursor.execute("SELECT COUNT(*) FROM messages WHERE type_mark IS NULL")
-            raw_count = cursor.fetchone()[0]
-
-            return {
-                "total": total,
-                "raw": raw_count,
-                "thing_summary_leaf": leaf_count,
-                "summary_condensed": condensed_count,
-                "db_path": self._db_path
-            }
-        except sqlite3.Error as e:
-            print(f"LosslessStore 统计失败: {e}")
-            return {}
-
-    def close(self) -> None:
-        """关闭数据库连接"""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
-
 
 class ContextBuilder:
     """
@@ -782,7 +549,7 @@ class ContextBuilder:
         
         # Step 2: 从 LcmInMemoryMemory 提取消息
         # 根据引擎模式传递正确的 leaf_mark
-        leaf_mark = self.engine._external_leaf_mark or self.engine.INTERNAL_LEAF_MARK
+        leaf_mark = self.engine._external_leaf_mark or MemoryMark.SUMMARY_LEAF
         grouped_msgs = await self.engine._memory.get_all_messages_grouped(leaf_mark=leaf_mark)
         raw_msgs = grouped_msgs["raw"]
         leaf_msgs = grouped_msgs["leaf"]
@@ -909,12 +676,22 @@ class LcmContextEngine:
     4. 构建活跃上下文
     
     叶子节点触发模式:
-    - 内部模式: 使用 SUMMARY_LEAF 标记，达到阈值自动触发浓缩
-    - 外部模式: 使用外部配置的 Mark，由外部控制摘要生成时机
+    - 内部模式：使用 MemoryMark.SUMMARY_LEAF 标记，达到阈值自动触发浓缩
+    - 外部模式：使用外部配置的 Mark，由外部控制摘要生成时机
+    
+    类常量（压缩触发阈值）:
+    - LEAF_THRESHOLD: 叶子节点数达到这个值时触发浓缩
+    - CONDENSED_THRESHOLD: 未浓缩的叶子节点数达到这个值时创建浓缩节点
+    - MAX_CONDENSED_LEVEL: 最大浓缩层级
     """
     
-    # 内部模式的叶子节点 Mark
-    INTERNAL_LEAF_MARK = "SUMMARY_LEAF"
+    # 压缩触发阈值
+    LEAF_THRESHOLD = 3  # 叶子节点数达到这个值时触发浓缩
+    CONDENSED_THRESHOLD = 3  # 未浓缩的叶子节点数达到这个值时创建浓缩节点
+    MAX_CONDENSED_LEVEL = 3  # 最大浓缩层级
+    
+    # 内部模式：每个叶子节点包含的默认消息数
+    DEFAULT_MESSAGES_PER_LEAF = 8  # 默认每组 8 条消息
     
     def __init__(
         self,
@@ -922,7 +699,9 @@ class LcmContextEngine:
         lossless_store: Optional[LosslessStore] = None,
         cleanup_strategy: str = "auto",  # "auto", "manual", "token_based"
         external_leaf_mark: Optional[str] = None,  # 外部 Leaf Mark，有值则启用外部模式
-        messages_per_leaf: int = 3,  # 内部模式：每个叶子节点包含的普通消息数
+        messages_per_leaf: int = DEFAULT_MESSAGES_PER_LEAF,  # 内部模式：每个叶子节点包含的普通消息数
+        summarizer: Optional[SummarizerBase] = None,  # 摘要器实例
+        model: Optional[ChatModelBase] = None,  # LLM 模型（用于自动创建 LLMSummarizer）
         **kwargs,
     ):
         """
@@ -937,16 +716,41 @@ class LcmContextEngine:
                 - "token_based": 基于 token 的清理
             external_leaf_mark: 外部 Leaf 节点 Mark
                 - None: 内部模式，使用 SUMMARY_LEAF，自动触发浓缩
-                - 有值: 外部模式，使用配置的 Mark，不自动触发浓缩
+                - 有值：外部模式，使用配置的 Mark，不自动触发浓缩
                 - 这是外部/内部 Leaf 逻辑的快速开关
+            messages_per_leaf: 内部模式：每个叶子节点包含的普通消息数
+            summarizer: 摘要器实例
+                - None: 根据 model 参数自动选择
+                - SummarizerBase 实例：使用指定的摘要器
+            model: LLM 模型（用于自动创建 LLMSummarizer）
+                - None: 使用 SimpleSummarizer（简单拼接）
+                - ChatModelBase 实例：使用 LLMSummarizer
             **kwargs: 其他参数
                 - max_raw_messages: 保留的最大普通消息数（默认 500）
                 - max_tokens: token 预算（默认 50000）
+                - max_chars_per_msg: 简单摘要器每条消息最大字符数（默认 100）
+                - max_msgs: 简单摘要器最多处理的消息数（默认 10）
         """
         # 保存配置
         self._external_leaf_mark = external_leaf_mark
         self._messages_per_leaf = messages_per_leaf  # 内部模式：每组消息数
         self._pending_messages: List[str] = []  # 内部模式：等待生成叶子的消息 ID 列表
+        
+        # 初始化摘要器
+        # 优先级：summarizer 参数 > model 参数 > 默认 SimpleSummarizer
+        if summarizer is not None:
+            self._summarizer = summarizer
+        elif model is not None:
+            self._summarizer = LLMSummarizer(
+                model=model,
+                max_chars_per_msg=kwargs.get("max_chars_per_msg", 500),
+                max_msgs=kwargs.get("max_msgs", 20),
+            )
+        else:
+            self._summarizer = SimpleSummarizer(
+                max_chars_per_msg=kwargs.get("max_chars_per_msg", 100),
+                max_msgs=kwargs.get("max_msgs", 10),
+            )
         
         # 根据策略配置 hooks
         if cleanup_strategy == "auto":
@@ -1014,6 +818,43 @@ class LcmContextEngine:
         
         await memory.delete(to_delete)
     
+    async def _generateLeafSummary(
+        self,
+        leaf_node: SummaryNode,
+    ) -> str:
+        """
+        生成叶子节点摘要（统一入口）
+        
+        Args:
+            leaf_node: 叶子节点
+        
+        Returns:
+            摘要内容字符串
+        """
+        # 从 messageIds 获取消息
+        messages = []
+        for msg_id in leaf_node.messageIds:
+            if msg_id in self._messageStore:
+                messages.append(self._messageStore[msg_id])
+        
+        # 调用摘要器
+        return await self._summarizer.summarize_leaf(messages, leaf_node.content)
+    
+    async def _generateCondensedSummary(
+        self,
+        nodes: List[SummaryNode],
+    ) -> str:
+        """
+        生成浓缩摘要（统一入口）
+        
+        Args:
+            nodes: 要浓缩的节点列表
+        
+        Returns:
+            浓缩后的内容字符串
+        """
+        return await self._summarizer.summarize_condensed(nodes)
+    
     async def addMessage(
         self,
         msg: ASMsg | str,
@@ -1030,7 +871,9 @@ class LcmContextEngine:
         
         Args:
             msg: 消息对象或字符串
-            type_mark: 消息类型标记（THING_SUMMARY_LEAF, SUMMARY_CONDENSED, 或 None）
+            type_mark: 消息类型标记
+              * 内部模式：SUMMARY_LEAF / SUMMARY_CONDENSED / None
+              * 外部模式：外部配置的 Mark / SUMMARY_CONDENSED / None
             thing_id: Thing ID
             thing_parent_id: 父 Thing ID
             summary_id: 摘要节点 ID
@@ -1079,55 +922,124 @@ class LcmContextEngine:
         # 3. 添加到 LcmInMemoryMemory（自动触发清理 hook）
         await self._memory.add(as_msg, marks=type_mark)
         
-        # 4. 内部模式：自动按数量分组创建叶子节点
+        # 4. 内部模式：检测是否需要自动创建叶子节点
         if self._external_leaf_mark is None and type_mark is None:
-            # 内部模式且是普通消息，累积到待处理列表
-            self._pending_messages.append(msg_id)
-            
-            # 达到阈值时自动创建叶子节点
-            if len(self._pending_messages) >= self._messages_per_leaf:
-                await self._auto_create_leaf()
+            # 内部模式且是普通消息，检查是否需要创建叶子节点
+            # 检查逻辑：查询数据库中未被 leaf 覆盖的普通消息数量
+            await self._checkAndAutoCreateLeaf()
         
         # 5. 浓缩检查已移到 updateLeafContent 中
         # 因为浓缩需要叶子节点 isSummarized=True
         
         return msg_id
     
-    async def _auto_create_leaf(self):
+    async def _checkAndAutoCreateLeaf(self):
         """
-        内部模式：自动创建叶子节点
+        内部模式：检查是否需要自动创建叶子节点（优化版）
         
-        当普通消息数量达到 messages_per_leaf 阈值时，自动创建一个叶子节点占位符。
+        通过查询数据库，找到未被 leaf 覆盖的普通消息，如果数量达到阈值则创建叶子节点。
+        
+        策略：
+        1. 先 COUNT 查询总量，判断是否超过阈值
+        2. 只有超过阈值时才查询具体消息列表
+        3. 查询时直接按 sequence_id 排序，限制数量
+        4. 保留最近 reserve_count 条消息（保留短期记忆）
         """
-        if not self._pending_messages:
+        # 保留最近的消息数量（短期记忆）
+        reserve_count = 8
+        
+        # Step 1: 先 COUNT 查询总量
+        total_count = self._lossless_store.count_unsummarized_messages()
+        
+        # Step 2: 判断是否需要处理
+        # 需要：总量 > messages_per_leaf + reserve_count
+        if total_count <= self._messages_per_leaf + reserve_count:
+            return  # 消息不够，不触发
+        
+        # Step 3: 查询具体消息列表（已按 sequence_id 排序）
+        # 只查询需要摘要的消息数量
+        unsummarized_msgs = self._lossless_store.get_unsummarized_messages(
+            limit=self._messages_per_leaf
+        )
+        
+        if not unsummarized_msgs:
             return
         
-        # 使用累积的消息 ID 创建叶子节点
-        message_ids = self._pending_messages.copy()
-        self._pending_messages.clear()
+        # Step 4: 提取消息 ID（查询结果已经按 sequence_id 排序，由远到近）
+        message_ids = [msg['id'] for msg in unsummarized_msgs]
+        
+        # Step 5: 创建叶子节点并生成摘要
+        await self._createLeafAndSummarize(message_ids)
+    
+    async def _createLeafAndSummarize(self, message_ids: List[str]):
+        """
+        创建叶子节点并生成摘要（内部模式）
+        
+        Args:
+            message_ids: 要摘要的消息 ID 列表（由远到近）
+        """
+        if not message_ids:
+            return
         
         # 创建叶子占位符
-        leaf_id = await self.addLeafPlaceholder(
-            thing_id=f"thing_auto_{len(self._leafNodes)+1:03d}",
+        # 内部模式下 thing_id=None，忽略 Thing 概念
+        leaf_id = await self._createLeafPlaceholder(
+            thing_id=None,
             message_ids=message_ids,
         )
         
         print(f"[内部模式] 自动创建叶子节点：{leaf_id[:8]}... (包含 {len(message_ids)} 条消息)")
         
-        # TODO: 这里之后可以自动调用 LLM 生成摘要
-        # 例如：content = await llm.generate_summary(message_ids)
-        # await self.updateLeafContent(leaf_id, content)
+        # 自动生成摘要
+        await self.generateLeafSummary(leaf_id)
     
     async def addLeafPlaceholder(
         self,
         thing_id: Optional[str] = None,
         message_ids: Optional[List[str]] = None,
-    ) -> str:
+    ) -> Optional[str]:
         """
-        添加叶子节点占位符
+        添加叶子节点占位符（外部模式专用）
+        
+        外部模式下，由外部调用此方法手动创建叶子节点。
+        内部模式下调用此方法会打印警告日志并返回 None。
         
         Args:
-            thing_id: Thing ID（可选，默认自动生成）
+            thing_id: Thing ID（外部模式必填）
+                - 外部模式：必须由外部调用者传入，不会自动生成
+                - 内部模式：忽略，会打印警告并返回 None
+            message_ids: 关联的消息 ID 列表
+        
+        Returns:
+            叶子节点的 summary_id，内部模式下返回 None
+        """
+        # 检查模式：只有外部模式才允许外部调用
+        if self._external_leaf_mark is None:
+            import logging
+            logging.warning(
+                "[内部模式] 不允许外部调用 addLeafPlaceholder，"
+                "内部模式下叶子节点由系统自动创建"
+            )
+            return None
+        
+        # 调用内部实现
+        return await self._createLeafPlaceholder(thing_id, message_ids)
+    
+    async def _createLeafPlaceholder(
+        self,
+        thing_id: Optional[str] = None,
+        message_ids: Optional[List[str]] = None,
+    ) -> str:
+        """
+        创建叶子节点占位符（内部方法）
+        
+        内部实现，不检查模式。由内部模式自动创建或外部模式验证后调用。
+        
+        Args:
+            thing_id: Thing ID（可选）
+                - 外部模式：由外部调用者传入
+                - 内部模式：传入 None，保持为空
+                - 不会自动生成
             message_ids: 关联的消息 ID 列表
         
         Returns:
@@ -1138,15 +1050,33 @@ class LcmContextEngine:
         summary_id = f"summ_{node_uuid}"
         
         # 先创建 ASMsg，获取其 ID
+        message_ids_list = message_ids or []
+        covered_message_count = len(message_ids_list)
+        
+        # 智能记录 covered_message_ids：
+        # - <= 64 条：记录所有 msg_id
+        # - > 64 条：只记录 span，在 memo 中添加备注
+        if covered_message_count <= 64:
+            covered_message_ids = message_ids_list
+            memo = []  # 空列表，表示没有备注
+        else:
+            covered_message_ids = None
+            memo = ["覆盖 msg 超过 64 条 msg，不再用 covered_message_ids 不记录。参考 span_start_msg_id，span_end_msg_id。"]
+        
         leaf_msg = ASMsg(
             name="system",
             content="",
             role="system",
             metadata={
                 "summary_id": summary_id,
-                "thing_id": thing_id or f"thing_{node_uuid}",
+                "thing_id": thing_id,  # 内部模式可以为 None
                 "summary_level": 1,
                 "summary_kind": "leaf",
+                "span_start_msg_id": message_ids_list[0] if message_ids_list else None,
+                "span_end_msg_id": message_ids_list[-1] if message_ids_list else None,
+                "covered_message_count": covered_message_count,
+                "covered_message_ids": covered_message_ids,
+                "memo": memo,
             }
         )
         
@@ -1159,17 +1089,19 @@ class LcmContextEngine:
             kind="leaf",
             content="",
             isSummarized=False,
-            messageIds=message_ids or [],
+            spanStartMsgId=leaf_msg.metadata["span_start_msg_id"],
+            spanEndMsgId=leaf_msg.metadata["span_end_msg_id"],
+            messageIds=message_ids_list,
         )
         self._leafNodes[summary_id] = leaf_node
         
         # 根据模式选择 Mark：
         # - 外部模式：使用外部配置的 Mark
-        # - 内部模式：使用 INTERNAL_LEAF_MARK
+        # - 内部模式：使用 MemoryMark.SUMMARY_LEAF
         leaf_mark = (
             self._external_leaf_mark 
             if self._external_leaf_mark is not None 
-            else self.INTERNAL_LEAF_MARK
+            else MemoryMark.SUMMARY_LEAF
         )
         
         # 添加到窗口缓存，标记为叶子节点
@@ -1211,41 +1143,85 @@ class LcmContextEngine:
                 "thing_id": leaf_node.thingId,
                 "summary_level": 1,
                 "summary_kind": "leaf",
+                "span_start_msg_id": leaf_node.spanStartMsgId,
+                "span_end_msg_id": leaf_node.spanEndMsgId,
+                "covered_message_count": len(leaf_node.messageIds),
+                "covered_message_ids": leaf_node.messageIds if len(leaf_node.messageIds) <= 64 else None,
+                "memo": [] if len(leaf_node.messageIds) <= 64 else ["覆盖 msg 超过 64 条 msg，不再用 covered_message_ids 不记录。参考 span_start_msg_id，span_end_msg_id。"],
             },
         )
+        
+        # 更新叶子节点覆盖的所有普通消息的 summary_parent_id
+        # 这样形成摘要父子关系：普通消息 -> 叶子节点
+        if leaf_node.messageIds:
+            for msg_id in leaf_node.messageIds:
+                self._lossless_store.update_message(
+                    msg_id,
+                    summary_parent_id=summary_id,
+                )
         
         # 更新摘要后，检查是否需要浓缩
         await self._checkAndCompact()
     
-    async def triggerLeafSummary(
+    async def generateLeafSummary(
         self,
         summary_id: str,
-    ):
+        message_ids: Optional[List[str]] = None,
+    ) -> str:
         """
-        触发指定 Leaf 的摘要生成（外部模式专用）
-        
-        在外部模式下，调用此方法通知引擎开始生成指定 Leaf 的摘要。
-        之后引擎可以调用 LLM 或其他逻辑生成摘要内容。
+        生成叶子节点摘要（统一入口，支持内部和外部模式）
         
         Args:
             summary_id: 叶子节点的 summary_id
+            message_ids: 要摘要的消息 ID 列表（可选）
+                - 外部模式：必须提供，用于指定要摘要的消息
+                - 内部模式：不需要提供，自动从 _pending_messages 获取
+        
+        Returns:
+            生成的摘要内容
         
         Raises:
-            ValueError: 当 summary_id 不存在时
+            ValueError: 当叶子节点不存在或外部模式未提供 message_ids 时
+        
+        逻辑说明:
+            - 外部模式：使用外部提供的 message_ids 进行摘要
+            - 内部模式：自动从 _pending_messages 获取需要摘要的消息
         """
         if summary_id not in self._leafNodes:
             raise ValueError(f"Leaf node {summary_id} not found")
         
         leaf_node = self._leafNodes[summary_id]
         
-        # 标记为正在生成摘要（防止被意外浓缩）
-        # 这里可以扩展状态机，目前先用 isSummarized 控制
-        # 后续可以添加：leaf_node.summary_status = "generating"
+        # 根据模式处理 message_ids
+        if self._external_leaf_mark is not None:
+            # 外部模式：必须提供 message_ids
+            if not message_ids:
+                raise ValueError(f"外部模式下 generateLeafSummary 必须提供 message_ids")
+            
+            # 使用外部提供的 message_ids 更新叶子节点
+            leaf_node.messageIds = message_ids
+            leaf_node.spanStartMsgId = message_ids[0]
+            leaf_node.spanEndMsgId = message_ids[-1]
+            
+            print(f"[外部模式] 生成 Leaf 摘要：{summary_id}")
+            print(f"  包含消息数：{len(message_ids)}")
+            print(f"  Span: {leaf_node.spanStartMsgId} 至 {leaf_node.spanEndMsgId}")
+        else:
+            # 内部模式：使用已有的 messageIds（在 _auto_create_leaf 中已设置）
+            if not leaf_node.messageIds:
+                raise ValueError(f"内部模式下叶子节点没有 messageIds，应该先调用 _auto_create_leaf")
+            
+            print(f"[内部模式] 生成 Leaf 摘要：{summary_id}")
+            print(f"  包含消息数：{len(leaf_node.messageIds)}")
+            print(f"  Span: {leaf_node.spanStartMsgId} 至 {leaf_node.spanEndMsgId}")
         
-        print(f"[外部模式] 触发 Leaf 摘要生成：{summary_id}")
-        # TODO: 这里之后可以调用 LLM 生成摘要
-        # 例如：content = await llm.generate_summary(leaf_node.messageIds)
-        # await self.updateLeafContent(summary_id, content)
+        # 调用统一的摘要生成方法
+        content = await self._generateLeafSummary(leaf_node)
+        
+        # 更新叶子节点内容（同时更新数据库和建立父子关系）
+        await self.updateLeafContent(summary_id, content)
+        
+        return content
     
     async def updateLeafSummaryByMsgId(
         self,
@@ -1280,7 +1256,7 @@ class LcmContextEngine:
     
     async def _checkAndCompact(self):
         """检查并执行压缩"""
-        if len(self._leafNodes) < LEAF_THRESHOLD:
+        if len(self._leafNodes) < self.LEAF_THRESHOLD:
             return
         
         # 收集未浓缩的叶子节点
@@ -1289,7 +1265,7 @@ class LcmContextEngine:
             if leaf.isSummarized and leaf.summary_parent_id is None
         ]
         
-        if len(uncondensed_leaves) >= CONDENSED_THRESHOLD:
+        if len(uncondensed_leaves) >= self.CONDENSED_THRESHOLD:
             await self._createCondensedSummary(uncondensed_leaves)
     
     async def _createCondensedSummary(
@@ -1311,23 +1287,26 @@ class LcmContextEngine:
         # 计算新级别
         first_node = nodes[0]
         newLevel = first_node.level + 1
-        if newLevel > MAX_CONDENSED_LEVEL:
+        if newLevel > self.MAX_CONDENSED_LEVEL:
             return None
         
-        # 生成浓缩内容（Mock 实现：简单拼接）
-        mockContent = "\n\n".join([node.content for node in nodes])
+        # 生成浓缩内容（使用统一的摘要方法）
+        condensedContent = await self._generateCondensedSummary(nodes)
         
         # 创建 SummaryNode（内存缓存）
         nodeUuid = shortuuid.uuid()
         summaryId = f"summ_{nodeUuid}"
         
+        # 浓缩节点的 thingId 默认为 None
+        # 只有外部模式时，外部调用者传入 thing_id 才会有值
+        # 不会自动生成 thing_id
         condensedNode = SummaryNode(
             msgId=nodeUuid,
             summaryId=summaryId,
-            thingId=f"thing_{nodeUuid}",
+            thingId=None,  # 默认为 None，不自动生成
             level=newLevel,
             kind="condensed",
-            content=mockContent,
+            content=condensedContent,
             isSummarized=True,
             messageIds=[node.msgId for node in nodes],
         )
@@ -1336,11 +1315,11 @@ class LcmContextEngine:
         # 创建对应的 Msg 并添加到窗口缓存
         condensed_msg = ASMsg(
             name="system",
-            content=mockContent,
+            content=condensedContent,
             role="system",
             metadata={
                 "summary_id": summaryId,
-                "thing_id": condensedNode.thingId,
+                "thing_id": None,  # 默认为 None
                 "summary_level": newLevel,
                 "summary_kind": "condensed",
             }
