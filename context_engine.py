@@ -37,6 +37,9 @@ from agentscope.message import Msg as ASMsg
 from agentscope.model import ChatModelBase
 from abc import ABC, abstractmethod
 
+# 导入新的 Pandas Memory 实现
+from context_memory import LcmPandasMemory
+
 # 从 context_model_store 导入数据模型和存储层
 from context_model_store import (
     MemoryMark,
@@ -300,218 +303,6 @@ class LLMSummarizer(SummarizerBase):
 
 
 
-# ============================================================================
-# 轻量扩展 InMemoryMemory - 提供 hook 机制
-# ============================================================================
-
-HookCallback = Callable[[Dict[str, Any]], Awaitable[None]]
-
-
-class LcmInMemoryMemory(InMemoryMemory):
-    """
-    为 LCM 扩展的 InMemoryMemory
-    
-    提供通用的 hook 机制，支持：
-    1. after_add: add 消息后触发
-    2. before_cleanup: 清理前触发
-    3. after_cleanup: 清理后触发
-    
-    通过参数注入提供：
-    1. 内部数据结构（content, size 等）
-    2. 外部方法的重要参数（budget, max_count 等）
-    3. 清理方法本身
-    """
-    
-    def __init__(
-        self,
-        hooks: Optional[Dict[str, HookCallback]] = None,
-        hook_params: Optional[Dict[str, Any]] = None,
-        **kwargs,
-    ):
-        """
-        初始化扩展的 InMemoryMemory
-        
-        Args:
-            hooks: Hook 回调函数字典
-                - "after_add": add 消息后触发
-                - "before_cleanup": 清理前触发
-                - "after_cleanup": 清理后触发
-            hook_params: 传递给 hook 的参数
-                - "max_raw_messages": 保留的最大普通消息数
-                - "max_tokens": token 预算
-                - "fresh_tail_count": 保护的新鲜消息数
-                - 其他自定义参数
-            **kwargs: 传递给父类的参数
-        """
-        super().__init__()
-        self._hooks = hooks or {}
-        self._hook_params = hook_params or {}
-    
-    async def add(
-        self,
-        memories: ASMsg | List[ASMsg] | None,
-        marks: str | List[str] | None = None,
-        allow_duplicates: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        """重写 add 方法，添加后触发 after_add hook"""
-        # 调用父类的 add
-        await super().add(memories, marks, allow_duplicates, **kwargs)
-        
-        # 触发 after_add hook
-        if "after_add" in self._hooks:
-            hook_data = {
-                # 内部数据结构
-                "memory": self,
-                "content": self.content,
-                "size": len(self.content),
-                
-                # 本次添加的消息
-                "added_messages": memories if isinstance(memories, list) else [memories] if memories else [],
-                "added_marks": marks,
-                
-                # 外部注入的参数
-                **self._hook_params,
-            }
-            try:
-                await self._hooks["after_add"](hook_data)
-            except Exception as e:
-                # Hook 异常不影响 add 操作
-                import logging
-                logging.warning(f"after_add hook failed: {e}")
-    
-    async def cleanup_window(
-        self,
-        max_raw_messages: Optional[int] = None,
-        hook_data: Optional[Dict[str, Any]] = None,
-    ) -> int:
-        """
-        清理窗口：删除超出数量的普通消息（无 mark 的）
-        
-        Args:
-            max_raw_messages: 保留的最大普通消息数，默认使用 hook_params 的值
-            hook_data: 可选的 hook 数据
-        
-        Returns:
-            删除的消息数量
-        """
-        # 触发 before_cleanup hook
-        if "before_cleanup" in self._hooks:
-            if hook_data is None:
-                hook_data = {}
-            hook_data.update({
-                "memory": self,
-                "content": self.content,
-                "size": len(self.content),
-                **self._hook_params,
-            })
-            try:
-                await self._hooks["before_cleanup"](hook_data)
-            except Exception as e:
-                import logging
-                logging.warning(f"before_cleanup hook failed: {e}")
-        
-        # 默认清理逻辑：按条数清理
-        max_count = max_raw_messages or self._hook_params.get("max_raw_messages", 500)
-        
-        # 获取所有普通消息（按顺序）
-        raw_msgs = [
-            msg for msg, marks in self.content
-            if not marks
-        ]
-        
-        if len(raw_msgs) <= max_count:
-            return 0
-        
-        # 删除最旧的 N 条
-        to_delete_count = len(raw_msgs) - max_count
-        to_delete_ids = [msg.id for msg in raw_msgs[:to_delete_count]]
-        
-        deleted_count = await self.delete(to_delete_ids)
-        
-        # 触发 after_cleanup hook
-        if "after_cleanup" in self._hooks:
-            if hook_data is None:
-                hook_data = {}
-            hook_data.update({
-                "memory": self,
-                "deleted_count": deleted_count,
-                "remaining_size": len(self.content),
-                **self._hook_params,
-            })
-            try:
-                await self._hooks["after_cleanup"](hook_data)
-            except Exception as e:
-                import logging
-                logging.warning(f"after_cleanup hook failed: {e}")
-        
-        return deleted_count
-    
-    async def trigger_cleanup(self, **kwargs) -> int:
-        """
-        触发清理（供外部调用）
-        
-        Args:
-            **kwargs: 覆盖 hook_params 的参数
-        
-        Returns:
-            删除的消息数量
-        """
-        # 临时更新参数
-        old_params = self._hook_params.copy()
-        self._hook_params.update(kwargs)
-        
-        try:
-            return await self.cleanup_window()
-        finally:
-            # 恢复参数
-            self._hook_params = old_params
-    
-    async def get_raw_messages(self) -> List[ASMsg]:
-        """获取所有普通消息（无 mark 的）"""
-        return [msg for msg, marks in self.content if not marks]
-    
-    async def get_messages_by_mark(self, mark: str) -> List[ASMsg]:
-        """获取指定 mark 的所有消息"""
-        return await self.get_memory(mark=mark)
-    
-    async def get_all_messages_grouped(
-        self,
-        leaf_mark: Optional[str] = None,
-    ) -> Dict[str, List[ASMsg]]:
-        """
-        获取所有消息并按类型分组
-        
-        Args:
-            leaf_mark: 叶子节点的 Mark（可选）
-                - None: 使用默认逻辑识别
-                - 有值：使用指定的 Mark
-        
-        Returns:
-            {
-                "raw": [...],  # 普通消息
-                "leaf": [...],  # 叶子节点
-                "condensed": [...]  # 浓缩节点
-            }
-        """
-        # 直接访问 self.content 获取 (msg, marks) 元组
-        result = {
-            "raw": [],
-            "leaf": [],
-            "condensed": [],
-        }
-        
-        for msg, marks in self.content:
-            if not marks:
-                result["raw"].append(msg)
-            elif leaf_mark is not None and marks == leaf_mark:
-                result["leaf"].append(msg)
-            elif MemoryMark.SUMMARY_CONDENSED in marks:
-                result["condensed"].append(msg)
-        
-        return result
-
-
 
 # ============================================================================
 # 核心类定义
@@ -519,10 +310,10 @@ class LcmInMemoryMemory(InMemoryMemory):
 
 class ContextBuilder:
     """
-    上下文构建器 - 从 LcmInMemoryMemory 提取消息并组装 ActiveContext
+    上下文构建器 - 从 LcmPandasMemory 提取消息并组装 ActiveContext
     
     构建策略:
-    1. 从 LcmInMemoryMemory 提取所有消息（按 mark 分类）
+    1. 从 LcmPandasMemory 提取所有消息（按 mark 分类）
     2. 从内存缓存获取摘要节点的完整信息
     3. 注入摘要（高层级 → 低层级）
     4. 选择原始消息（贪心算法）
@@ -672,7 +463,7 @@ class LcmContextEngine:
     核心功能:
     1. 添加消息（普通消息、叶子节点、浓缩节点）
     2. 分层摘要管理
-    3. 窗口缓存管理（使用 LcmInMemoryMemory）
+    3. 窗口缓存管理（使用 LcmPandasMemory）
     4. 构建活跃上下文
     
     叶子节点触发模式:
@@ -695,7 +486,7 @@ class LcmContextEngine:
     
     def __init__(
         self,
-        memory: Optional[LcmInMemoryMemory] = None,
+        memory: Optional[LcmPandasMemory] = None,
         lossless_store: Optional[LosslessStore] = None,
         cleanup_strategy: str = "auto",  # "auto", "manual", "token_based"
         external_leaf_mark: Optional[str] = None,  # 外部 Leaf Mark，有值则启用外部模式
@@ -708,7 +499,7 @@ class LcmContextEngine:
         初始化 LCM 引擎
         
         Args:
-            memory: LcmInMemoryMemory 实例（可选，默认创建）
+            memory: LcmPandasMemory 实例（可选，默认创建）
             lossless_store: LosslessStore 实例（可选，默认创建）
             cleanup_strategy: 清理策略
                 - "auto": 每次 add 后自动清理
@@ -752,71 +543,164 @@ class LcmContextEngine:
                 max_msgs=kwargs.get("max_msgs", 10),
             )
         
-        # 根据策略配置 hooks
-        if cleanup_strategy == "auto":
-            hooks = {
-                "after_add": self._auto_cleanup_hook,
-            }
-            hook_params = {
-                "max_raw_messages": kwargs.get("max_raw_messages", 500),
-            }
-        elif cleanup_strategy == "token_based":
-            hooks = {
-                "after_add": self._token_based_cleanup_hook,
-            }
-            hook_params = {
-                "max_tokens": kwargs.get("max_tokens", 50000),
-            }
-        else:  # manual
-            hooks = {}
-            hook_params = {
-                "max_raw_messages": kwargs.get("max_raw_messages", 500),
-            }
-        
-        self._memory = memory or LcmInMemoryMemory(
-            hooks=hooks,
-            hook_params=hook_params,
-        )
         self._lossless_store = lossless_store or LosslessStore()
+        self._memory = memory or LcmPandasMemory()
+        self._initialized = False
+        self._cleanup_strategy = cleanup_strategy
+        self._max_raw_messages = kwargs.get("max_raw_messages", 500)
+        self._max_tokens = kwargs.get("max_tokens", 50000)
         
         # 内存缓存（摘要节点的完整信息）
+        # LcmPandasMemory 统一管理所有消息数据（单一数据源）
         self._leafNodes: Dict[str, SummaryNode] = {}
         self._condensedNodes: List[SummaryNode] = []
-        self._messageStore: Dict[str, ASMsg] = {}
-        self._messageOrder: List[str] = []
     
-    async def _auto_cleanup_hook(self, hook_data: Dict[str, Any]):
-        """自动清理 hook"""
-        memory: LcmInMemoryMemory = hook_data["memory"]
-        await memory.cleanup_window()
-    
-    async def _token_based_cleanup_hook(self, hook_data: Dict[str, Any]):
-        """基于 token 的清理 hook"""
-        memory: LcmInMemoryMemory = hook_data["memory"]
-        max_tokens = hook_data.get("max_tokens", 50000)
-        estimator = TokenEstimator()
+    async def _load_data_to_memory_on_startup(self) -> None:
+        """
+        首次启动时从 Store 加载数据到 Memory
         
-        # 计算当前 token 数
-        current_tokens = sum(
-            estimator.estimate(msg.content)
-            for msg, marks in memory.content
-            if not marks  # 只计算普通消息
+        加载策略：
+        1. 所有普通消息（未标记的）- 保留最近的 N 条
+        2. 所有叶子节点摘要（SUMMARY_LEAF）
+        3. 所有浓缩节点摘要（SUMMARY_CONDENSED）
+        
+        这个策略同时作用于初始化和运行时。
+        """
+        try:
+            all_messages = self._lossless_store.get_all_messages()
+            if not all_messages:
+                return
+            
+            # 加载策略配置
+            MAX_RAW_MESSAGES = 500  # 保留的最大普通消息数
+            
+            # 分类消息
+            raw_messages = []
+            leaf_summaries = []
+            condensed_summaries = []
+            
+            for msg_dict in all_messages:
+                type_mark = msg_dict.get('type_mark')
+                
+                if type_mark is None:
+                    # 普通消息
+                    raw_messages.append(msg_dict)
+                elif type_mark == MemoryMark.SUMMARY_LEAF:
+                    # 叶子节点摘要
+                    leaf_summaries.append(msg_dict)
+                elif type_mark == MemoryMark.SUMMARY_CONDENSED:
+                    # 浓缩节点摘要
+                    condensed_summaries.append(msg_dict)
+            
+            # 限制普通消息数量（保留最近的）
+            if len(raw_messages) > MAX_RAW_MESSAGES:
+                raw_messages = raw_messages[-MAX_RAW_MESSAGES:]
+            
+            # 合并所有消息
+            messages_to_load = raw_messages + leaf_summaries + condensed_summaries
+            
+            # 加载到内存缓存
+            await self._memory.load_from_data(messages_to_load)
+            
+            print(f"[初始化加载] 从数据库加载 {len(messages_to_load)} 条记录到内存:")
+            print(f"  - 普通消息：{len(raw_messages)} 条")
+            print(f"  - 叶子摘要：{len(leaf_summaries)} 条")
+            print(f"  - 浓缩摘要：{len(condensed_summaries)} 条")
+            
+        except Exception as e:
+            print(f"[初始化加载] 加载数据失败：{e}")
+    
+    async def _ensure_initialized(self) -> None:
+        """确保已初始化（懒加载）"""
+        if not self._initialized:
+            await self._load_data_to_memory_on_startup()
+            self._initialized = True
+    
+    async def _sync_message_to_memory_and_store(
+        self,
+        msg: ASMsg,
+        type_mark: Optional[str],
+        **kwargs,
+    ) -> None:
+        """
+        同步消息到 Memory 和 Store
+        
+        Args:
+            msg: 消息对象
+            type_mark: 消息类型标记
+            **kwargs: 额外参数（thing_id, summary_id 等）
+        """
+        # 确保已初始化
+        await self._ensure_initialized()
+        
+        # 1. 添加到持久化存储
+        try:
+            self._lossless_store.add_message(
+                msg_id=msg.id,
+                role=msg.role,
+                content=msg.content,
+                type_mark=type_mark,
+                thing_id=kwargs.get('thing_id'),
+                thing_parent_id=kwargs.get('thing_parent_id'),
+                summary_id=kwargs.get('summary_id'),
+                summary_parent_id=kwargs.get('summary_parent_id'),
+                summary_level=kwargs.get('summary_level'),
+                metadata=kwargs.get('metadata'),
+            )
+        except Exception as e:
+            print(f"[Warning] LosslessStore.add_message 失败：{e}")
+        
+        # 2. 添加到内存缓存
+        await self._memory.add(
+            msg,
+            marks=type_mark,
+            thing_id=kwargs.get('thing_id'),
+            summary_id=kwargs.get('summary_id'),
+            summary_parent_id=kwargs.get('summary_parent_id'),
+            summary_level=kwargs.get('summary_level'),
+            metadata=kwargs.get('metadata'),
         )
-        
-        if current_tokens <= max_tokens:
+    
+    async def _cleanup_memory(self) -> None:
+        """根据清理策略清理内存"""
+        if self._cleanup_strategy == "manual":
             return
         
-        # 删除旧消息直到满足条件
-        to_delete = []
-        for msg, marks in memory.content:
-            if marks:  # 跳过摘要节点
-                continue
-            to_delete.append(msg.id)
-            current_tokens -= estimator.estimate(msg.content)
-            if current_tokens <= max_tokens:
-                break
+        estimator = TokenEstimator()
         
-        await memory.delete(to_delete)
+        # 获取所有普通消息
+        all_messages = await self._memory.get_memory()
+        raw_messages = [msg for msg in all_messages if not hasattr(msg, 'metadata') or not msg.metadata.get('summary_id')]
+        
+        if self._cleanup_strategy == "auto":
+            # 按条数清理
+            if len(raw_messages) <= self._max_raw_messages:
+                return
+            
+            # 删除最旧的
+            to_delete_count = len(raw_messages) - self._max_raw_messages
+            to_delete_ids = [msg.id for msg in raw_messages[:to_delete_count]]
+            await self._memory.delete(to_delete_ids)
+            
+        elif self._cleanup_strategy == "token_based":
+            # 计算当前 token 数
+            current_tokens = sum(
+                estimator.estimate(msg.content)
+                for msg in raw_messages
+            )
+            
+            if current_tokens <= self._max_tokens:
+                return
+            
+            # 删除旧消息直到满足条件
+            to_delete = []
+            for msg in raw_messages:
+                to_delete.append(msg.id)
+                current_tokens -= estimator.estimate(msg.content)
+                if current_tokens <= self._max_tokens:
+                    break
+            
+            await self._memory.delete(to_delete)
     
     async def _generateLeafSummary(
         self,
@@ -831,11 +715,8 @@ class LcmContextEngine:
         Returns:
             摘要内容字符串
         """
-        # 从 messageIds 获取消息
-        messages = []
-        for msg_id in leaf_node.messageIds:
-            if msg_id in self._messageStore:
-                messages.append(self._messageStore[msg_id])
+        # 从 DataFrame 中查询消息
+        messages = await self._memory.get_messages_by_ids(leaf_node.messageIds)
         
         # 调用摘要器
         return await self._summarizer.summarize_leaf(messages, leaf_node.content)
@@ -896,31 +777,20 @@ class LcmContextEngine:
         if metadata is None:
             metadata = as_msg.metadata or {}
         
-        # 1. 先添加到持久化存储（LosslessStore）
-        try:
-            self._lossless_store.add_message(
-                msg_id=msg_id,
-                role=as_msg.role,
-                content=as_msg.content,
-                type_mark=type_mark,
-                thing_id=thing_id,
-                thing_parent_id=thing_parent_id,
-                summary_id=summary_id,
-                summary_parent_id=summary_parent_id,
-                summary_level=summary_level,
-                metadata=metadata,
-            )
-        except Exception as e:
-            # 记录异常，但不影响后续操作
-            print(f"[Warning] LosslessStore.add_message 失败：{e}")
-            # 继续执行，不影响内存缓存
+        # 1. 同步到 Memory 和 Store
+        await self._sync_message_to_memory_and_store(
+            as_msg,
+            type_mark=type_mark,
+            thing_id=thing_id,
+            thing_parent_id=thing_parent_id,
+            summary_id=summary_id,
+            summary_parent_id=summary_parent_id,
+            summary_level=summary_level,
+            metadata=metadata,
+        )
         
-        # 2. 添加到内存缓存（_messageStore 和 _messageOrder）
-        self._messageStore[msg_id] = as_msg
-        self._messageOrder.append(msg_id)
-        
-        # 3. 添加到 LcmInMemoryMemory（自动触发清理 hook）
-        await self._memory.add(as_msg, marks=type_mark)
+        # 3. 触发清理（如果配置为自动清理）
+        await self._cleanup_memory()
         
         # 4. 内部模式：检测是否需要自动创建叶子节点
         if self._external_leaf_mark is None and type_mark is None:
@@ -1155,6 +1025,13 @@ class LcmContextEngine:
         # 这样形成摘要父子关系：普通消息 -> 叶子节点
         if leaf_node.messageIds:
             for msg_id in leaf_node.messageIds:
+                # 更新 Memory
+                await self._memory.update_message_summary_parent(
+                    msg_id=msg_id,
+                    summary_parent_id=summary_id,
+                )
+                
+                # 更新数据库
                 self._lossless_store.update_message(
                     msg_id,
                     summary_parent_id=summary_id,
@@ -1345,8 +1222,14 @@ class LcmContextEngine:
         
         # 更新被浓缩的节点：内存和数据库都要更新
         for node in nodes:
-            # 更新内存
+            # 更新内存（SummaryNode）
             node.summary_parent_id = summaryId
+            
+            # 更新 Memory（LcmPandasMemory）
+            await self._memory.update_message_summary_parent(
+                msg_id=node.msgId,
+                summary_parent_id=summaryId,
+            )
             
             # 更新数据库中的 summary_parent_id
             try:

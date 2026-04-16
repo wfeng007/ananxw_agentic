@@ -522,6 +522,28 @@ class LosslessStore:
             return []
 
 
+    def get_all_messages(self) -> list[dict]:
+        """
+        获取所有消息（用于加载到内存缓存）
+        
+        Returns:
+            所有消息列表（按 sequence_id 排序）
+        """
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, sequence_id, type_mark, thing_id, summary_id,
+                       summary_parent_id, summary_level, role, content,
+                       created_at, metadata
+                FROM messages
+                ORDER BY sequence_id
+            """)
+            return [dict(row) for row in cursor.fetchall()]
+        except sqlite3.Error as e:
+            print(f"LosslessStore 查询失败：{e}")
+            return []
+
     def get_unsummarized_leaves(self, leaf_mark: str) -> list[dict]:
         """
         获取所有未更新的叶子节点（is_summarized=False）
