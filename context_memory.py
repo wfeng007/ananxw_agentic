@@ -344,6 +344,41 @@ class LcmPandasMemory(MemoryBase):
             
             return [self._row_to_msg(row) for _, row in result.iterrows()]
     
+    async def get_messages_by_type_mark(self, type_mark: str) -> List[ASMsg]:
+        """
+        根据 type_mark 获取消息
+        
+        Args:
+            type_mark: 消息类型标记
+        
+        Returns:
+            消息列表
+        """
+        async with self._lock:
+            # 筛选
+            mask = self._df['type_mark'] == type_mark
+            result = self._df[mask].sort_values('sequence_id')
+            
+            return [self._row_to_msg(row) for _, row in result.iterrows()]
+    
+    async def get_leaf_nodes(self) -> List[ASMsg]:
+        """
+        获取所有叶子节点
+        
+        Returns:
+            叶子节点消息列表
+        """
+        return await self.get_messages_by_type_mark(MemoryMark.SUMMARY_LEAF)
+    
+    async def get_condensed_nodes(self) -> List[ASMsg]:
+        """
+        获取所有浓缩节点
+        
+        Returns:
+            浓缩节点消息列表
+        """
+        return await self.get_messages_by_type_mark(MemoryMark.SUMMARY_CONDENSED)
+    
     async def replace_range_with_summary(
         self,
         start_ordinal: int,
@@ -398,6 +433,36 @@ class LcmPandasMemory(MemoryBase):
             
             return snapshot
     
+    def get_stats_sync(self) -> Optional[Dict[str, Any]]:
+        """
+        获取统计信息（同步版本，用于非 async 上下文）
+        
+        Returns:
+            统计信息字典，如果失败返回 None
+        """
+        try:
+            # 确保 created_at 列是 datetime 类型
+            created_at_col = pd.to_datetime(self._df['created_at'], errors='coerce')
+            
+            # 估算 token 数（简单估算：每条消息 content 长度 / 4）
+            total_token_count = sum(
+                len(str(content)) // 4 
+                for content in self._df['content'].fillna('')
+            )
+            
+            return {
+                'total_messages': len(self._df),
+                'by_mark': self._df['type_mark'].value_counts().to_dict(),
+                'by_level': self._df['summary_level'].value_counts().to_dict(),
+                'memory_size_mb': self._df.memory_usage(deep=True).sum() / 1024 / 1024,
+                'total_token_count': total_token_count,
+                'oldest_message': created_at_col.min() if len(self._df) > 0 else None,
+                'newest_message': created_at_col.max() if len(self._df) > 0 else None,
+            }
+        except Exception as e:
+            logger.exception(f"get_stats_sync failed: {e}")
+            return None
+    
     async def get_stats(self) -> Dict[str, Any]:
         """
         获取统计信息
@@ -406,13 +471,23 @@ class LcmPandasMemory(MemoryBase):
             统计信息字典
         """
         async with self._lock:
+            # 确保 created_at 列是 datetime 类型
+            created_at_col = pd.to_datetime(self._df['created_at'], errors='coerce')
+            
+            # 估算 token 数（简单估算：每条消息 content 长度 / 4）
+            total_token_count = sum(
+                len(str(content)) // 4 
+                for content in self._df['content'].fillna('')
+            )
+            
             return {
                 'total_messages': len(self._df),
                 'by_mark': self._df['type_mark'].value_counts().to_dict(),
                 'by_level': self._df['summary_level'].value_counts().to_dict(),
                 'memory_size_mb': self._df.memory_usage(deep=True).sum() / 1024 / 1024,
-                'oldest_message': self._df['created_at'].min() if len(self._df) > 0 else None,
-                'newest_message': self._df['created_at'].max() if len(self._df) > 0 else None,
+                'total_token_count': total_token_count,
+                'oldest_message': created_at_col.min() if len(self._df) > 0 else None,
+                'newest_message': created_at_col.max() if len(self._df) > 0 else None,
             }
     
     async def get_all_messages_grouped(self, leaf_mark: Optional[str] = None) -> Dict[str, List[ASMsg]]:
@@ -458,11 +533,37 @@ class LcmPandasMemory(MemoryBase):
     
     def _row_to_msg(self, row: pd.Series) -> ASMsg:
         """将 DataFrame 行转换为 Msg"""
-        return ASMsg(
+        import json
+        
+        # 解析 metadata
+        metadata = None
+        if row.get('metadata'):
+            try:
+                metadata = json.loads(row['metadata']) if isinstance(row['metadata'], str) else row['metadata']
+            except Exception:
+                metadata = {}
+        
+        # 创建 ASMsg
+        msg = ASMsg(
             name=row['role'],
             content=row['content'],
             role=row['role'],
         )
+        
+        # 设置 metadata
+        if metadata:
+            msg.metadata = metadata
+        
+        # 设置其他属性（从 DataFrame 列）
+        msg.id = row['id']
+        msg.type_mark = row['type_mark']
+        msg.thing_id = row.get('thing_id')
+        msg.summary_id = row.get('summary_id')
+        msg.summary_parent_id = row.get('summary_parent_id')
+        msg.summary_level = row.get('summary_level')
+        msg.created_at = row.get('created_at')
+        
+        return msg
     
     async def load_from_data(self, data: List[dict]) -> None:
         """
@@ -478,3 +579,65 @@ class LcmPandasMemory(MemoryBase):
             else:
                 self._df = pd.DataFrame(columns=MEMORY_COLUMNS)
                 self._next_sequence_id = 0
+    
+    def get_oldest_message_id(self) -> Optional[str]:
+        """
+        获取 Memory 中最远期的消息 ID（按 sequence_id）
+        
+        Returns:
+            最远期消息的 ID，如果 Memory 为空则返回 None
+        """
+        try:
+            if len(self._df) == 0:
+                return None
+            
+            # 按 sequence_id 排序，获取最远期的消息 ID
+            oldest_row = self._df.loc[self._df['sequence_id'].idxmin()]
+            return oldest_row['id']
+        except Exception as e:
+            logger.exception(f"get_oldest_message_id failed: {e}")
+            return None
+    
+    async def update_message_content(self, msg_id: str, content: str) -> None:
+        """
+        更新消息内容
+        
+        Args:
+            msg_id: 消息 ID
+            content: 新内容
+        """
+        async with self._lock:
+            mask = self._df['id'] == msg_id
+            if not mask.any():
+                raise ValueError(f"Message {msg_id} not found")
+            self._df.loc[mask, 'content'] = content
+    
+    async def update_message_metadata(self, msg_id: str, metadata: dict) -> None:
+        """
+        更新消息 metadata
+        
+        Args:
+            msg_id: 消息 ID
+            metadata: 新 metadata
+        """
+        async with self._lock:
+            mask = self._df['id'] == msg_id
+            if not mask.any():
+                raise ValueError(f"Message {msg_id} not found")
+            import json
+            self._df.loc[mask, 'metadata'] = json.dumps(metadata)
+    
+    async def get_messages_range(self, since_id: Optional[str] = None, limit: Optional[int] = None) -> List[ASMsg]:
+        """
+        获取指定范围的消息（从 Database 查询，用于压缩）
+        
+        Args:
+            since_id: 起始消息 ID（包含），None 表示从头开始
+            limit: 最大返回数量，None 表示不限制
+        
+        Returns:
+            消息列表（按 sequence_id 排序，从远到新）
+        """
+        # 注意：这个方法需要访问 Database，所以需要通过 Engine 调用
+        # 这里只提供 Memory 层面的接口，实际查询由 Engine 协调
+        raise NotImplementedError("get_messages_range should be called via Engine")

@@ -333,6 +333,55 @@ class LosslessStore:
         except sqlite3.Error as e:
             print(f"LosslessStore 更新 summary_parent_id 失败：{e}")
             return False
+    
+    def validate_message_ids_exist(self, message_ids: List[str]) -> tuple[bool, List[str]]:
+        """
+        验证消息 ID 列表是否都存在于数据库中
+        
+        Args:
+            message_ids: 消息 ID 列表
+        
+        Returns:
+            (all_exist, missing_ids) 元组：
+            - all_exist: 是否所有 ID 都存在
+            - missing_ids: 不存在的 ID 列表（如果 all_exist 为 True 则为空列表）
+        """
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            
+            if not message_ids:
+                return (False, [])
+            
+            # 使用 COUNT 快速验证
+            placeholders = ','.join('?' * len(message_ids))
+            cursor.execute(f"""
+                SELECT COUNT(*) as cnt
+                FROM messages
+                WHERE id IN ({placeholders})
+            """, message_ids)
+            
+            count = cursor.fetchone()[0]
+            
+            # 如果数量不匹配，查询具体哪些 ID 不存在
+            if count != len(message_ids):
+                # 查询存在的 ID
+                cursor.execute(f"""
+                    SELECT id
+                    FROM messages
+                    WHERE id IN ({placeholders})
+                """, message_ids)
+                
+                existing_ids = {row[0] for row in cursor.fetchall()}
+                missing_ids = [mid for mid in message_ids if mid not in existing_ids]
+                
+                return (False, missing_ids)
+            
+            return (True, [])
+            
+        except sqlite3.Error as e:
+            print(f"LosslessStore 验证消息 ID 失败：{e}")
+            return (False, message_ids)  # 出错时假设所有 ID 都不存在
 
     def get_message(self, msg_id: str) -> Optional[dict]:
         """
@@ -542,6 +591,55 @@ class LosslessStore:
             return [dict(row) for row in cursor.fetchall()]
         except sqlite3.Error as e:
             print(f"LosslessStore 查询失败：{e}")
+            return []
+    
+    def get_messages_since(self, since_id: str, limit: Optional[int] = None) -> List[dict]:
+        """
+        获取指定消息之后的所有消息（用于压缩）
+        
+        Args:
+            since_id: 起始消息 ID（包含）
+            limit: 最大返回数量，None 表示不限制
+        
+        Returns:
+            消息列表（按 sequence_id 排序，从远到新）
+        """
+        try:
+            conn = self._get_connection()
+            cursor = conn.cursor()
+            
+            # 先查询 since_id 对应的 sequence_id
+            cursor.execute("SELECT sequence_id FROM messages WHERE id = ?", (since_id,))
+            row = cursor.fetchone()
+            if not row:
+                return []
+            
+            since_sequence_id = row['sequence_id']
+            
+            # 查询该 sequence_id 之后的所有消息
+            if limit:
+                cursor.execute("""
+                    SELECT id, sequence_id, type_mark, thing_id, summary_id,
+                           summary_parent_id, summary_level, role, content,
+                           created_at, metadata
+                    FROM messages
+                    WHERE sequence_id >= ?
+                    ORDER BY sequence_id
+                    LIMIT ?
+                """, (since_sequence_id, limit))
+            else:
+                cursor.execute("""
+                    SELECT id, sequence_id, type_mark, thing_id, summary_id,
+                           summary_parent_id, summary_level, role, content,
+                           created_at, metadata
+                    FROM messages
+                    WHERE sequence_id >= ?
+                    ORDER BY sequence_id
+                """, (since_sequence_id,))
+            
+            return [dict(row) for row in cursor.fetchall()]
+        except sqlite3.Error as e:
+            print(f"LosslessStore get_messages_since 查询失败：{e}")
             return []
 
     def get_unsummarized_leaves(self, leaf_mark: str) -> list[dict]:
