@@ -20,7 +20,14 @@ from agentscope.message import Msg as ASMsg
 
 
 # 默认数据库路径常量
-DEFAULT_DB_PATH = "./lcm_workspace/lossless_store.db"
+# 支持从环境变量读取，或基于当前工作目录
+import os
+_db_path = os.environ.get('LCM_DB_PATH')
+if _db_path:
+    DEFAULT_DB_PATH = _db_path
+else:
+    # 默认使用相对路径
+    DEFAULT_DB_PATH = "./lcm_workspace/lossless_store.db"
 
 
 # ============================================================================

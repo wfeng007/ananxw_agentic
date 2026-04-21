@@ -63,8 +63,6 @@ class ContextManagementPolicy:
         hard_threshold_ratio: Optional[float] = None,
         leaf_summary_threshold: Optional[int] = None,
         condensation_threshold: Optional[int] = None,
-        max_raw_messages: Optional[int] = None,
-        min_raw_messages: Optional[int] = None,
         protected_raw_messages: Optional[int] = None,
         max_compaction_rounds: Optional[int] = None,
         monitoring_interval: Optional[float] = None,
@@ -87,8 +85,6 @@ class ContextManagementPolicy:
         self.leaf_summary_threshold = leaf_summary_threshold if leaf_summary_threshold is not None else self.DEFAULT_LEAF_SUMMARY_THRESHOLD
         self.condensation_threshold = condensation_threshold if condensation_threshold is not None else self.DEFAULT_CONDENSATION_THRESHOLD
         
-        self.max_raw_messages = max_raw_messages if max_raw_messages is not None else self.DEFAULT_MAX_RAW_MESSAGES
-        self.min_raw_messages = min_raw_messages if min_raw_messages is not None else self.DEFAULT_MIN_RAW_MESSAGES
         self.protected_raw_messages = protected_raw_messages if protected_raw_messages is not None else self.DEFAULT_PROTECTED_RAW_MESSAGES
         
         self.max_compaction_rounds = max_compaction_rounds if max_compaction_rounds is not None else self.DEFAULT_MAX_COMPACTION_ROUNDS
@@ -329,7 +325,7 @@ class ContextManagementPolicy:
                     logger.debug(f"外部模式：查询 mark={external_leaf_mark} 的叶子节点")
                     
                     if external_leaf_mark:
-                        leaf_msgs = await self.engine._memory.get_messages_by_type_mark(external_leaf_mark)
+                        leaf_msgs = await self.engine._memory.get_memory(mark=external_leaf_mark)
                         logger.debug(f"查询到 {len(leaf_msgs)} 个外部模式叶子节点")
                     else:
                         leaf_msgs = []

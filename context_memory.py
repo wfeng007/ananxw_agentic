@@ -168,7 +168,7 @@ class LcmPandasMemory(MemoryBase):
         Args:
             mark: 要获取的标记，None 表示获取所有
             exclude_mark: 要排除的标记
-            prepend_summary: 是否在开头添加压缩摘要
+            prepend_summary: 是否在开头添加压缩摘要（暂未实现）
             **kwargs: 额外参数
         
         Returns:
@@ -186,15 +186,6 @@ class LcmPandasMemory(MemoryBase):
             
             # 转换为 Msg 列表
             messages = [self._row_to_msg(row) for _, row in df.iterrows()]
-            
-            # 添加压缩摘要
-            if prepend_summary and hasattr(self, '_compressed_summary') and self._compressed_summary:
-                summary_msg = ASMsg(
-                    name="system",
-                    content=self._compressed_summary,
-                    role="system"
-                )
-                messages.insert(0, summary_msg)
             
             return messages
     
@@ -344,23 +335,6 @@ class LcmPandasMemory(MemoryBase):
             
             return [self._row_to_msg(row) for _, row in result.iterrows()]
     
-    async def get_messages_by_type_mark(self, type_mark: str) -> List[ASMsg]:
-        """
-        根据 type_mark 获取消息
-        
-        Args:
-            type_mark: 消息类型标记
-        
-        Returns:
-            消息列表
-        """
-        async with self._lock:
-            # 筛选
-            mask = self._df['type_mark'] == type_mark
-            result = self._df[mask].sort_values('sequence_id')
-            
-            return [self._row_to_msg(row) for _, row in result.iterrows()]
-    
     async def get_leaf_nodes(self) -> List[ASMsg]:
         """
         获取所有叶子节点
@@ -368,7 +342,7 @@ class LcmPandasMemory(MemoryBase):
         Returns:
             叶子节点消息列表
         """
-        return await self.get_messages_by_type_mark(MemoryMark.SUMMARY_LEAF)
+        return await self.get_memory(mark=MemoryMark.SUMMARY_LEAF)
     
     async def get_condensed_nodes(self) -> List[ASMsg]:
         """

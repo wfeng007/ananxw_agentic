@@ -57,6 +57,85 @@ from context_model_store import (
 )
 
 
+# ============================================================================
+# 抽象基类 - LCM 上下文引擎接口
+# ============================================================================
+
+class BaseContextEngine(ABC):
+    """
+    LCM 上下文引擎的抽象基类（接口）
+    
+    定义了 LCM 引擎的核心方法，所有实现都必须遵循此接口。
+    """
+    
+    @abstractmethod
+    async def addMessage(self, message: ASMsg) -> str:
+        """
+        添加消息到上下文引擎
+        
+        Args:
+            message: 要添加的消息
+            
+        Returns:
+            消息 ID
+        """
+        pass
+    
+    @abstractmethod
+    async def addLeafPlaceholder(
+        self,
+        message_ids: List[str],
+        thing_id: Optional[str] = None,
+    ) -> str:
+        """
+        添加叶子节点占位符
+        
+        Args:
+            message_ids: 要关联的消息 ID 列表
+            thing_id: 外部 Thing ID（可选）
+            
+        Returns:
+            占位符 ID
+        """
+        pass
+    
+    @abstractmethod
+    async def currentActiveContext(self, budget: Optional[ContextBudget] = None) -> ActiveContext:
+        """
+        获取当前活跃上下文
+        
+        Args:
+            budget: Token 预算（可选，默认使用引擎配置的预算）
+            
+        Returns:
+            活跃上下文对象
+        """
+        pass
+    
+    @abstractmethod
+    async def generateLeafSummary(
+        self,
+        summary_id: str,
+        message_ids: List[str],
+    ) -> str:
+        """
+        生成叶子节点摘要
+        
+        Args:
+            summary_id: 叶子节点 ID
+            message_ids: 要生成摘要的消息 ID 列表
+            
+        Returns:
+            生成的摘要内容
+        """
+        pass
+
+
+# ============================================================================
+# LCM 上下文引擎实现
+# ============================================================================
+
+
 
 
 
@@ -347,7 +426,7 @@ class ContextBuilder:
         condensed_msgs = grouped_msgs["condensed"]
         
         # Step 3: 收集分层摘要（从内存缓存）
-        summaries_by_level = self.collect_summaries_by_level()
+        summaries_by_level = await self.collect_summaries_by_level()
         
         # Step 4: 注入摘要（高层级 → 低层级）
         llm_messages = []
@@ -390,33 +469,69 @@ class ContextBuilder:
             compression_ratio=compression_ratio,
         )
     
-    def collect_summaries_by_level(self) -> Dict[int, List[SummaryNode]]:
+    async def collect_summaries_by_level(self) -> Dict[int, List[SummaryNode]]:
         """
         收集分层摘要
         
         从内存缓存中收集：
-        - _condensedNodes: 浓缩节点（level >= 2）
-        - _leafNodes: 叶子节点（level = 1），只收集未浓缩的
+        - 浓缩节点（level >= 2）
+        - 叶子节点（level = 1），只收集未浓缩的
         
         Returns:
             {level: [SummaryNode, ...]}
         """
         summaries_by_level = {}
         
-        # 收集浓缩节点
-        for node in self.engine._condensedNodes:
-            level = node.level
-            if level not in summaries_by_level:
-                summaries_by_level[level] = []
-            summaries_by_level[level].append(node)
+        # 从 Memory 收集所有摘要节点
+        # Memory 会根据 mark 筛选（SUMMARY_LEAF 或外部模式的 mark）
+        leaf_mark = self.engine._external_leaf_mark or MemoryMark.SUMMARY_LEAF
         
-        # 收集未浓缩的叶子节点
-        uncondensed_leaves = [
-            leaf for leaf in self.engine._leafNodes.values()
-            if leaf.isSummarized and leaf.summary_parent_id is None
-        ]
-        if uncondensed_leaves:
-            summaries_by_level[1] = summaries_by_level.get(1, []) + uncondensed_leaves
+        # 收集叶子节点（level = 1）
+        leaf_msgs = await self.engine._memory.get_memory(mark=leaf_mark)
+        for msg in leaf_msgs:
+            metadata = msg.metadata or {}
+            # 只收集未浓缩的叶子节点（summary_parent_id 为 None）
+            if metadata.get('summary_parent_id') is None and metadata.get('summary_level') == 1:
+                # 转换为 SummaryNode
+                leaf_node = SummaryNode(
+                    msgId=msg.id,
+                    summaryId=metadata.get('summary_id'),
+                    thingId=metadata.get('thing_id'),
+                    level=1,
+                    kind="leaf",
+                    content=msg.content,
+                    isSummarized=True,
+                    spanStartMsgId=metadata.get('span_start_msg_id'),
+                    spanEndMsgId=metadata.get('span_end_msg_id'),
+                    messageIds=metadata.get('covered_message_ids', []),
+                    summary_parent_id=None,
+                )
+                if 1 not in summaries_by_level:
+                    summaries_by_level[1] = []
+                summaries_by_level[1].append(leaf_node)
+        
+        # 收集浓缩节点（level >= 2）
+        condensed_msgs = await self.engine._memory.get_memory(mark=MemoryMark.SUMMARY_CONDENSED)
+        for msg in condensed_msgs:
+            metadata = msg.metadata or {}
+            level = metadata.get('summary_level', 1)
+            if level >= 2:
+                condensed_node = SummaryNode(
+                    msgId=msg.id,
+                    summaryId=metadata.get('summary_id'),
+                    thingId=None,
+                    level=level,
+                    kind="condensed",
+                    content=msg.content,
+                    isSummarized=True,
+                    spanStartMsgId=metadata.get('span_start_msg_id'),
+                    spanEndMsgId=metadata.get('span_end_msg_id'),
+                    messageIds=metadata.get('message_ids', []),
+                    summary_parent_id=metadata.get('summary_parent_id'),
+                )
+                if level not in summaries_by_level:
+                    summaries_by_level[level] = []
+                summaries_by_level[level].append(condensed_node)
         
         return summaries_by_level
     
@@ -456,7 +571,7 @@ class ContextBuilder:
         return selected, tokens_used
 
 
-class LcmContextEngine:
+class LcmContextEngine(BaseContextEngine):
     """
     LCM 上下文引擎 - 简化版实现
     
@@ -498,8 +613,6 @@ class LcmContextEngine:
         hard_threshold_ratio: Optional[float] = None,
         leaf_summary_threshold: Optional[int] = None,
         condensation_threshold: Optional[int] = None,
-        max_raw_messages: Optional[int] = None,
-        min_raw_messages: Optional[int] = None,
         protected_raw_messages: Optional[int] = None,  # 保护的最近原始消息数
         max_compaction_rounds: Optional[int] = None,
         monitoring_interval: Optional[float] = None,
@@ -522,14 +635,12 @@ class LcmContextEngine:
             model: LLM 模型（用于自动创建 LLMSummarizer）
                 - None: 使用 SimpleSummarizer（简单拼接）
                 - ChatModelBase 实例：使用 LLMSummarizer
-            # 策略参数（所有清理逻辑由 Policy 统一管理）
+            # 策略参数（所有清理逻辑由 Policy 统一管理，基于 Token 预算）
             budget: Token 预算（默认 100000）
             soft_threshold_ratio: Soft threshold 比例（默认 0.6）
             hard_threshold_ratio: Hard threshold 比例（默认 1.0）
             leaf_summary_threshold: 叶子摘要触发阈值（默认 8）
             condensation_threshold: 浓缩触发阈值（默认 5）
-            max_raw_messages: 最大原始消息数（默认 50）
-            min_raw_messages: 最小原始消息数（默认 10）
             protected_raw_messages: 保护的最近原始消息数（默认 8）
             max_compaction_rounds: 最大压缩轮次（默认 3）
             monitoring_interval: 监控间隔（秒，默认 60.0）
@@ -563,10 +674,8 @@ class LcmContextEngine:
         self._memory = memory or LcmPandasMemory()
         self._initialized = False
         
-        # 内存缓存（摘要节点的完整信息）
-        # LcmPandasMemory 统一管理所有消息数据（单一数据源）
-        self._leafNodes: Dict[str, SummaryNode] = {}
-        self._condensedNodes: List[SummaryNode] = []
+        # 注意：所有节点数据都由 LcmPandasMemory 统一管理（单一数据源）
+        # 不再使用 self._leafNodes 和 self._condensedNodes 冗余缓存
         
         # ========== 新的策略和运行时 ==========
         
@@ -578,8 +687,6 @@ class LcmContextEngine:
             hard_threshold_ratio=hard_threshold_ratio,
             leaf_summary_threshold=leaf_summary_threshold,
             condensation_threshold=condensation_threshold,
-            max_raw_messages=max_raw_messages,
-            min_raw_messages=min_raw_messages,
             protected_raw_messages=protected_raw_messages,
             max_compaction_rounds=max_compaction_rounds,
             monitoring_interval=monitoring_interval,
@@ -641,12 +748,50 @@ class LcmContextEngine:
     
 
     
+    async def generateLeafSummary(
+        self,
+        summary_id: str,
+        message_ids: List[str],
+    ) -> str:
+        """
+        生成叶子节点摘要（公开方法，主要用于外部模式）
+        
+        Args:
+            summary_id: 叶子节点的 summary_id
+            message_ids: 关联的消息 ID 列表
+        
+        Returns:
+            摘要内容字符串
+        """
+        # 从 DataFrame 中查询消息
+        messages = await self._memory.get_messages_by_ids(message_ids)
+        
+        # 创建一个临时的 SummaryNode 用于调用摘要器
+        from context_model_store import SummaryNode
+        temp_leaf_node = SummaryNode(
+            msgId=f"temp_{summary_id}",
+            summaryId=summary_id,
+            thingId=None,
+            level=1,
+            kind="leaf",
+            content="",  # 占位符内容
+            isSummarized=False,
+            tokenCount=0,
+            spanStartMsgId=message_ids[0] if message_ids else "",
+            spanEndMsgId=message_ids[-1] if message_ids else "",
+            messageIds=message_ids,
+            summary_parent_id=None,
+        )
+        
+        # 调用摘要器
+        return await self._summarizer.summarize_leaf(messages, temp_leaf_node.content)
+    
     async def _generateLeafSummary(
         self,
         leaf_node: SummaryNode,
     ) -> str:
         """
-        生成叶子节点摘要（统一入口）
+        生成叶子节点摘要（内部方法）
         
         Args:
             leaf_node: 叶子节点
@@ -984,7 +1129,7 @@ class LcmContextEngine:
             # 更新模式：从 Memory 查询已有叶子
             # 外部模式需要查询外部 mark 的节点
             if self._external_leaf_mark:
-                leaf_msgs = await self._memory.get_messages_by_type_mark(self._external_leaf_mark)
+                leaf_msgs = await self._memory.get_memory(mark=self._external_leaf_mark)
             else:
                 leaf_msgs = await self._memory.get_leaf_nodes()
             
@@ -1339,192 +1484,21 @@ class LcmContextEngine:
         active_context = await self.currentActiveContext(system_prompt, budget)
         return active_context.messages
     
-    async def cleanup(self, max_raw_messages: Optional[int] = None):
+    async def cleanup(self):
         """
-        手动触发清理
+        手动触发清理（基于 Token 预算自动清理）
         
-        Args:
-            max_raw_messages: 保留的最大普通消息数
+        注意：不再支持按消息条数控制，完全基于 Token 预算
         """
-        await self._memory.trigger_cleanup(max_raw_messages=max_raw_messages)
+        await self._memory.trigger_cleanup()
 
-# 基础调试参考代码
-# 不要随便删除
+
+# 基础调试参考代码，已清理。
 async def main():
-    """LcmContextEngine 递归浓缩测试 - 内部模式"""
-    print("=" * 60)
-    print("LcmContextEngine 递归浓缩测试 - 内部模式（SUMMARY_LEAF）")
-    print("=" * 60)
-
-    memory = InMemoryMemory()
-    lossless_store = LosslessStore()
-    # 不传 external_leaf_mark，使用内部模式
-    engine = LcmContextEngine(memory, lossless_store)
-
-    all_leaf_ids = []
-    all_msg_ids = []
-
-    print("\n=== 第一阶段：创建 16 个叶子节点（4 组×4 个）触发 level 2 浓缩 ===")
-    for group in range(4):
-        print(f"\n--- 第 {group+1} 组：创建 4 个叶子节点 ---")
-        group_leaf_ids = []
-        group_msg_ids = []
-        
-        for i in range(4):
-            msg_ids = []
-            for j in range(6):
-                msg = ASMsg(name="user", content=f"组{group+1}-叶子{i+1}-消息{j+1}", role="user")
-                msg_id = await engine.addMessage(msg)
-                msg_ids.append(msg_id)
-            
-            leaf_id = await engine.addLeafPlaceholder(message_ids=msg_ids)
-            group_leaf_ids.append(leaf_id)
-            group_msg_ids.append(msg_ids)
-            print(f"  创建叶子 {leaf_id}: 关联 {len(msg_ids)} 条消息")
-        
-        all_leaf_ids.extend(group_leaf_ids)
-        all_msg_ids.extend(group_msg_ids)
-        
-        print(f"\n更新第 {group+1} 组的 4 个叶子节点内容...")
-        for leaf_id, msg_ids in zip(group_leaf_ids, group_msg_ids):
-            leaf_node = engine._leafNodes[leaf_id]
-            content = f"[LEAF L1] 组{group+1}-叶子{msg_ids[0]} 到 {msg_ids[-1]}"
-            engine.updateLeafContent(
-                summary_id=leaf_id,
-                content=content,
-                span_start_msg_id=msg_ids[0],
-                span_end_msg_id=msg_ids[-1],
-                compressed_msg_ids=msg_ids
-            )
-        
-        stats = engine.getStats()
-        print(f"  当前统计：叶子={stats['leafNodes']}, 已总结={stats['summarizedLeaves']}, 浓缩={stats['condensedNodes']}")
-
-    print("\n=== 第二阶段：继续创建 12 个叶子节点（3 组×4 个）来触发更多 L2 浓缩 ===")
-    for group in range(4, 7):
-        print(f"\n--- 第 {group+1} 组：创建 4 个叶子节点 ---")
-        group_leaf_ids = []
-        group_msg_ids = []
-        
-        for i in range(4):
-            msg_ids = []
-            for j in range(6):
-                msg = ASMsg(name="user", content=f"组{group+1}-叶子{i+1}-消息{j+1}", role="user")
-                msg_id = await engine.addMessage(msg)
-                msg_ids.append(msg_id)
-            
-            leaf_id = await engine.addLeafPlaceholder(message_ids=msg_ids)
-            group_leaf_ids.append(leaf_id)
-            group_msg_ids.append(msg_ids)
-            print(f"  创建叶子 {leaf_id}: 关联 {len(msg_ids)} 条消息")
-        
-        all_leaf_ids.extend(group_leaf_ids)
-        all_msg_ids.extend(group_msg_ids)
-        
-        print(f"\n更新第 {group+1} 组的 4 个叶子节点内容...")
-        for leaf_id, msg_ids in zip(group_leaf_ids, group_msg_ids):
-            leaf_node = engine._leafNodes[leaf_id]
-            content = f"[LEAF L1] 组{group+1}-叶子{msg_ids[0]} 到 {msg_ids[-1]}"
-            engine.updateLeafContent(
-                summary_id=leaf_id,
-                content=content,
-                span_start_msg_id=msg_ids[0],
-                span_end_msg_id=msg_ids[-1],
-                compressed_msg_ids=msg_ids
-            )
-        
-        stats = engine.getStats()
-        print(f"  当前统计：叶子={stats['leafNodes']}, 已总结={stats['summarizedLeaves']}, 浓缩={stats['condensedNodes']}")
-    
-    print("\n=== 第三阶段：创建 16 个叶子节点（4 组×4 个）来触发 L3 浓缩 ===")
-    for group in range(7, 11):
-        print(f"\n--- 第 {group+1} 组：创建 4 个叶子节点 ---")
-        group_leaf_ids = []
-        group_msg_ids = []
-        
-        for i in range(4):
-            msg_ids = []
-            for j in range(6):
-                msg = ASMsg(name="user", content=f"组{group+1}-叶子{i+1}-消息{j+1}", role="user")
-                msg_id = await engine.addMessage(msg)
-                msg_ids.append(msg_id)
-            
-            leaf_id = await engine.addLeafPlaceholder(message_ids=msg_ids)
-            group_leaf_ids.append(leaf_id)
-            group_msg_ids.append(msg_ids)
-            print(f"  创建叶子 {leaf_id}: 关联 {len(msg_ids)} 条消息")
-        
-        all_leaf_ids.extend(group_leaf_ids)
-        all_msg_ids.extend(group_msg_ids)
-        
-        print(f"\n更新第 {group+1} 组的 4 个叶子节点内容...")
-        for leaf_id, msg_ids in zip(group_leaf_ids, group_msg_ids):
-            leaf_node = engine._leafNodes[leaf_id]
-            content = f"[LEAF L1] 组{group+1}-叶子{msg_ids[0]} 到 {msg_ids[-1]}"
-            engine.updateLeafContent(
-                summary_id=leaf_id,
-                content=content,
-                span_start_msg_id=msg_ids[0],
-                span_end_msg_id=msg_ids[-1],
-                compressed_msg_ids=msg_ids
-            )
-        
-        stats = engine.getStats()
-        print(f"  当前统计：叶子={stats['leafNodes']}, 已总结={stats['summarizedLeaves']}, 浓缩={stats['condensedNodes']}")
-
-    print("\n=== 第四阶段：最终统计 ===")
-    stats = engine.getStats()
-    print(f"总统计信息：{stats}")
-
-    print("\n=== 第五阶段：查看数据库记录 ===")
-    store_stats = lossless_store.get_stats()
-    print(f"LosslessStore 统计：{store_stats}")
-    
-    conn = lossless_store._get_connection()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT 
-            COUNT(*) as total,
-            SUM(CASE WHEN summary_level IS NULL THEN 1 ELSE 0 END) as null_level,
-            SUM(CASE WHEN summary_level = 1 THEN 1 ELSE 0 END) as level_1,
-            SUM(CASE WHEN summary_level = 2 THEN 1 ELSE 0 END) as level_2,
-            SUM(CASE WHEN summary_level = 3 THEN 1 ELSE 0 END) as level_3
-        FROM messages
-    """)
-    row = cursor.fetchone()
-    print(f"\n数据库层级分布:")
-    print(f"  总记录数：{row['total']}")
-    print(f"  普通消息 (NULL): {row['null_level']}")
-    print(f"  叶子节点 (L1): {row['level_1']}")
-    print(f"  浓缩节点 (L2): {row['level_2']}")
-    print(f"  浓缩节点 (L3): {row['level_3']}")
-
-    print("\n=== 第六阶段：查看浓缩节点详情 ===")
-    cursor.execute("""
-        SELECT id, type_mark, summary_level, thing_id, summary_id, content
-        FROM messages 
-        WHERE type_mark = 'SUMMARY_CONDENSED'
-        ORDER BY summary_level, created_at
-    """)
-    condensed_rows = cursor.fetchall()
-    print(f"\n浓缩节点共 {len(condensed_rows)} 个:")
-    for row in condensed_rows:
-        preview = row['content'][:60] + "..." if len(row['content']) > 60 else row['content']
-        print(f"  L{row['summary_level']}: {row['thing_id']} - {preview}")
-
-    print("\n=== 第七阶段：获取活跃上下文 ===")
-    context = await engine.getActiveContext()
-    print(f"上下文消息数量：{len(context)}")
-    for idx, msg in enumerate(context[:10]):
-        preview = msg.content[:50] + "..." if len(msg.content) > 50 else msg.content
-        print(f"  [{idx}] {msg.role}: {preview}")
-    if len(context) > 10:
-        print(f"  ... 还有 {len(context) - 10} 条消息")
-
-    lossless_store.close()
-    print("\n测试完成 - 递归浓缩验证成功！")
+    pass
 
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.run(main())
+    # import asyncio
+    # asyncio.run(main())
+    pass
